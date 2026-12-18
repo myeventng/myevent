@@ -8,10 +8,12 @@ import { SignInOauthButton } from '@/components/auth/sign-in-oauth-button';
 import { useSearchParams } from 'next/navigation';
 import { HomeIcon, CalendarIcon } from 'lucide-react';
 import Link from 'next/link';
+import { authUrl, safeRedirectPath } from '@/lib/safe-redirect';
 
 function LoginContent() {
   const searchParams = useSearchParams();
-  const redirectTo = searchParams.get('redirectTo') || '/events';
+  const redirectTo = safeRedirectPath(searchParams.get('redirectTo')) ?? '/events';
+  const inviteEmail = searchParams.get('email');
 
   return (
     <div className="space-y-8 w-full">
@@ -40,8 +42,8 @@ function LoginContent() {
 
       <div className="space-y-6">
         <div className="flex flex-col gap-4">
-          <SignInOauthButton provider="google" />
-          <SignInOauthButton provider="facebook" />
+          <SignInOauthButton provider="google" redirectTo={redirectTo} />
+          <SignInOauthButton provider="facebook" redirectTo={redirectTo} />
         </div>
 
         <div className="relative">
@@ -56,17 +58,19 @@ function LoginContent() {
         </div>
 
         <LoginForm />
-        <MagicLinkLoginForm />
+        <MagicLinkLoginForm
+          redirectTo={redirectTo !== '/events' ? redirectTo : undefined}
+          defaultEmail={inviteEmail ?? ''}
+        />
 
         <div className="text-center space-y-2">
           <p className="text-gray-400 text-sm">
             Don&apos;t have an account?{' '}
             <Link
-              href={`/auth/register${
-                redirectTo !== '/events'
-                  ? `?redirectTo=${encodeURIComponent(redirectTo)}`
-                  : ''
-              }`}
+              href={authUrl('/auth/register', {
+                redirectTo: redirectTo !== '/events' ? redirectTo : null,
+                email: inviteEmail,
+              })}
               className="text-purple-400 hover:text-purple-300 transition-colors"
             >
               Register now

@@ -10,6 +10,9 @@ import { staffInviteEmail } from '@/lib/email/templates/staff-invite-email';
 import { ROLE_LABELS, ALL_STAFF_PERMISSIONS } from '@/lib/staff/permissions';
 import * as staff from '@/lib/staff/service';
 import { StaffError } from '@/lib/staff/service';
+import { getStaffSummary } from '@/lib/staff/access';
+import { inviteVerifiedEmail } from '@/lib/auth-invite-context';
+import { APIError } from 'better-auth/api';
 
 type Result<T = undefined> = { success: true; data: T; message?: string } | { success: false; message: string };
 
@@ -146,13 +149,59 @@ export async function listMyStaffAction() {
   }
 }
 
-export async function acceptStaffInviteAction(token: string): Promise<Result<{ organizerName: string }>> {
+export async function acceptStaffInviteAction(token: string): Promise<Result<{ organizerName: string; role: 'MANAGER' | 'SCANNER' }>> {
   try {
     const { session } = await actor();
     const r = await staff.acceptInvite({ id: session.user.id, email: session.user.email }, token);
     const org = await prisma.user.findUnique({ where: { id: r.organizerId }, select: { name: true, email: true } });
     revalidatePath('/dashboard');
-    return { success: true, data: { organizerName: org?.name || org?.email || 'the organizer' }, message: 'You have joined the team' };
+    return { success: true, data: { organizerName: org?.name || org?.email || 'the organizer', role: r.role }, message: 'You have joined the team' };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+const inviteSignUpSchema = z.object({
+  token: z.string().min(1).max(200),
+  name: z.string().trim().min(2, 'Enter your full name').max(100),
+  password: z.string().min(6, 'Password must be at least 6 characters').max(128),
+});
+
+/**
+ * Create the invited person's account straight from the invitation link and sign them in.
+ * Public (they have no session yet) but gated by the live, single-use invitation token: the
+ * account can only ever be created for the address the organizer invited, and because the
+ * invitation email proved they own that inbox the account is stored as verified — no second
+ * verification email, no lost link. Joining the team is still the separate "accept" step.
+ */
+export async function signUpWithInviteAction(input: z.input<typeof inviteSignUpSchema>): Promise<Result> {
+  try {
+    const v = inviteSignUpSchema.safeParse(input);
+    if (!v.success) return { success: false, message: v.error.issues[0].message };
+    const { token, name, password } = v.data;
+
+    const row = await staff.requirePendingInvite(token);
+    const email = row.email;
+
+    const existing = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } }, select: { id: true } });
+    if (existing) return { success: false, message: 'An account with this email already exists. Sign in to accept the invitation.' };
+
+    // The marker makes the auth layer store this one address as verified (see auth-invite-context.ts).
+    await inviteVerifiedEmail.run({ email }, () => auth.api.signUpEmail({ body: { name, email, password } }));
+    await auth.api.signInEmail({ headers: await headers(), body: { email, password } });
+
+    return { success: true, data: undefined, message: 'Account created' };
+  } catch (e) {
+    if (e instanceof APIError) return { success: false, message: e.message || 'Could not create your account.' };
+    return fail(e);
+  }
+}
+
+/** Teams the signed-in user belongs to as staff, and what they can do — drives the staff navigation. */
+export async function getMyStaffSummaryAction() {
+  try {
+    const { actor: a } = await actor();
+    return { success: true as const, data: await getStaffSummary(a.id) };
   } catch (e) {
     return fail(e);
   }

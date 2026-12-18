@@ -2,20 +2,23 @@ import Link from 'next/link';
 import { Button } from '@/components/ui/button';
 import { CheckCircle, ArrowLeftIcon, MailIcon } from 'lucide-react';
 import { ResendVerificationButton } from '@/components/auth/resend-verification-button';
+import { authUrl, safeRedirectPath } from '@/lib/safe-redirect';
 
 interface PageProps {
-  searchParams: Promise<{ email?: string }>;
+  searchParams: Promise<{ email?: string; redirectTo?: string }>;
 }
 
 export default async function RegisterSuccessPage({ searchParams }: PageProps) {
-  const { email } = await searchParams;
+  const { email, redirectTo: rawRedirect } = await searchParams;
+  const redirectTo = safeRedirectPath(rawRedirect);
+  const loginHref = authUrl('/auth/login', { redirectTo, email: email && email.includes('@') ? email : null });
   const hasEmail = Boolean(email && email.includes('@'));
 
   return (
     <div className="space-y-8 w-full">
       <div className="flex items-center mb-6">
         <Link
-          href="/auth/login"
+          href={loginHref}
           className="text-gray-400 hover:text-white flex items-center gap-2 text-sm"
         >
           <ArrowLeftIcon className="h-4 w-4" />
@@ -60,13 +63,13 @@ export default async function RegisterSuccessPage({ searchParams }: PageProps) {
         </div>
 
         <div className="flex flex-col items-center gap-3">
-          {hasEmail && <ResendVerificationButton email={email as string} />}
+          {hasEmail && <ResendVerificationButton email={email as string} redirectTo={redirectTo} />}
           <Button
             asChild
             variant="ghost"
             className="text-purple-400 hover:text-purple-300 hover:bg-transparent"
           >
-            <Link href="/auth/login">Already verified? Go to login</Link>
+            <Link href={loginHref}>Already verified? Go to login</Link>
           </Button>
         </div>
 

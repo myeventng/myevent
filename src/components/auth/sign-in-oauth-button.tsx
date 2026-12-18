@@ -3,15 +3,19 @@
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { signIn } from '@/lib/auth-client';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 
 interface SignInOauthButtonProps {
   provider: 'google' | 'facebook';
   signUp?: boolean;
+  /** Safe same-origin path to land on after the provider returns. Defaults to /events. */
+  redirectTo?: string;
 }
 
 export const SignInOauthButton = ({
   provider,
   signUp,
+  redirectTo,
 }: SignInOauthButtonProps) => {
   const [isPending, setIsPending] = useState(false);
 
@@ -19,7 +23,7 @@ export const SignInOauthButton = ({
     setIsPending(true);
     await signIn.social({
       provider,
-      callbackURL: '/events',
+      callbackURL: safeRedirectPath(redirectTo) ?? '/events',
       errorCallbackURL: '/auth/login/error',
     });
     setIsPending(false);

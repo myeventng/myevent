@@ -13,6 +13,8 @@ import { hashPassword, verifyPassword } from '@/lib/bcrypt';
 import { normalizeName } from '@/lib/utils';
 import { ac, roles } from '@/lib/permissions';
 import { sendEmailAction } from '@/actions/send-email.action';
+import { isInviteVerified } from '@/lib/auth-invite-context';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 
 const options = {
   database: prismaAdapter(prisma, {
@@ -23,8 +25,14 @@ const options = {
     expiresIn: 60 * 60,
     autoSignInAfterVerification: true,
     sendVerificationEmail: async ({ user, url }) => {
+      // Signed up through a staff invitation: the invitation email already proved the mailbox.
+      if (user.emailVerified) return;
+
       const link = new URL(url);
-      link.searchParams.set('callbackURL', '/auth/verify');
+      // Keep a safe destination the caller asked for (e.g. the staff-invite accept page) so the
+      // verification link lands back in the flow; otherwise use the default verify screen.
+      const requested = safeRedirectPath(link.searchParams.get('callbackURL'));
+      link.searchParams.set('callbackURL', requested && requested !== '/' ? requested : '/auth/verify');
 
       const result = await sendEmailAction({
         to: user.email,
@@ -105,6 +113,12 @@ const options = {
 
           if (ADMIN_EMAILS.includes(user.email)) {
             return { data: { ...user, role: 'ADMIN' } };
+          }
+
+          // Only set inside signUpWithInviteAction after a live invitation token was validated
+          // for this exact address (see auth-invite-context.ts).
+          if (isInviteVerified(user.email)) {
+            return { data: { ...user, emailVerified: true } };
           }
 
           return { data: user };

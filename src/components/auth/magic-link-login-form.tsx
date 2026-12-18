@@ -7,8 +7,15 @@ import { Label } from '@/components/ui/label';
 import { MailIcon, SparklesIcon } from 'lucide-react';
 import { signIn } from '@/lib/auth-client';
 import { toast } from 'sonner';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 
-export const MagicLinkLoginForm = () => {
+export const MagicLinkLoginForm = ({
+  redirectTo,
+  defaultEmail = '',
+}: {
+  redirectTo?: string;
+  defaultEmail?: string;
+}) => {
   const [isPending, setIsPending] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
   const emailRef = useRef<HTMLInputElement>(null);
@@ -24,7 +31,7 @@ export const MagicLinkLoginForm = () => {
     await signIn.magicLink({
       email,
       name: email.split('@')[0],
-      callbackURL: '/auth-redirect',
+      callbackURL: safeRedirectPath(redirectTo) ?? '/auth-redirect',
       fetchOptions: {
         onRequest: () => {
           setIsPending(true);
@@ -68,6 +75,7 @@ export const MagicLinkLoginForm = () => {
                   ref={emailRef}
                   type="email"
                   id="magic-email"
+                  defaultValue={defaultEmail}
                   placeholder="you@example.com"
                   className="pl-10 bg-gray-800 border-gray-700 text-white placeholder:text-gray-500 focus:ring-purple-500 focus:border-purple-500"
                 />

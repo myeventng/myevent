@@ -1,8 +1,16 @@
 import { RegisterForm } from '@/components/auth/register-form';
 import { SignInOauthButton } from '@/components/auth/sign-in-oauth-button';
 import Link from 'next/link';
+import { authUrl, safeRedirectPath } from '@/lib/safe-redirect';
 
-export default function RegisterPage() {
+interface PageProps {
+  searchParams: Promise<{ redirectTo?: string; email?: string }>;
+}
+
+export default async function RegisterPage({ searchParams }: PageProps) {
+  const sp = await searchParams;
+  const redirectTo = safeRedirectPath(sp.redirectTo);
+  const email = sp.email ?? '';
   return (
     <div className="space-y-8 w-full">
       <div className="text-center space-y-2">
@@ -12,8 +20,8 @@ export default function RegisterPage() {
 
       <div className="space-y-6">
         <div className="flex flex-col gap-4">
-          <SignInOauthButton provider="google" signUp />
-          <SignInOauthButton provider="facebook" signUp />
+          <SignInOauthButton provider="google" signUp redirectTo={redirectTo ?? undefined} />
+          <SignInOauthButton provider="facebook" signUp redirectTo={redirectTo ?? undefined} />
         </div>
 
         <div className="relative">
@@ -27,13 +35,13 @@ export default function RegisterPage() {
           </div>
         </div>
 
-        <RegisterForm />
+        <RegisterForm redirectTo={redirectTo} defaultEmail={email} />
 
         <div className="text-center">
           <p className="text-gray-400 text-sm">
             Already have an account?{' '}
             <Link
-              href="/auth/login"
+              href={authUrl('/auth/login', { redirectTo, email })}
               className="text-purple-400 hover:text-purple-300"
             >
               Sign in

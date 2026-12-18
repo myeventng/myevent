@@ -3,7 +3,7 @@ import { DashboardLayout } from '@/components/layout/dashboard-layout';
 import { EditEventForm } from '@/components/events/edit-event-form';
 import { getEventById } from '@/actions/event.actions';
 import { getServerSideAuth } from '@/lib/auth-server';
-import { redirect } from 'next/navigation';
+import { can, resolveEventAccess } from '@/lib/staff/access';
 
 interface OrganizerEditEventPageProps {
   params: Promise<{
@@ -14,9 +14,9 @@ interface OrganizerEditEventPageProps {
 export default async function OrganizerEditEventPage({
   params,
 }: OrganizerEditEventPageProps) {
+  // Any signed-in user may reach this page; WHO may edit THIS event is decided below, from the database.
   const session = await getServerSideAuth({
     roles: ['USER', 'ADMIN'],
-    subRoles: ['ORGANIZER', 'STAFF', 'SUPER_ADMIN'],
   });
 
   if (!session) {
@@ -33,19 +33,45 @@ export default async function OrganizerEditEventPage({
 
   const event = response.data;
 
-  // Check if the user owns this event (unless they're an admin)
+  // Platform admins, and organizers who own the event (unchanged rules).
   const isAdmin =
     session.user.role === 'ADMIN' &&
     ['STAFF', 'SUPER_ADMIN'].includes(session.user.subRole);
+  const isOwner =
+    ['ORGANIZER', 'STAFF', 'SUPER_ADMIN'].includes(session.user.subRole) &&
+    event.userId === session.user.id;
 
-  if (!isAdmin && event.userId !== session.user.id) {
+  // Invited team members: an ACTIVE membership of this event's organizer that covers this event and
+  // grants MANAGE_EVENTS. (updateEvent re-checks the same thing when they save.)
+  let isTeamEditor = false;
+  if (!isAdmin && !isOwner) {
+    const access = await resolveEventAccess(
+      { id: session.user.id, role: session.user.role },
+      id
+    );
+    isTeamEditor = access?.via === 'STAFF' && can(access, 'MANAGE_EVENTS');
+  }
+
+  if (!isAdmin && !isOwner && !isTeamEditor) {
     notFound();
   }
+
+  // The event payload carries order/buyer/rating data. Team members edit details only — never
+  // send them sales, buyer or customer records.
+  const initialData = isTeamEditor
+    ? {
+        ...event,
+        orders: [],
+        ratings: [],
+        waitingList: [],
+        ticketTypes: (event.ticketTypes ?? []).map((t: any) => ({ ...t, tickets: [] })),
+      }
+    : event;
 
   return (
     <DashboardLayout session={session}>
       <EditEventForm
-        initialData={event}
+        initialData={initialData}
         isEditing={true}
         userRole={session.user.role}
         userSubRole={session.user.subRole}

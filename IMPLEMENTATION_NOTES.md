@@ -182,3 +182,14 @@ Deploy: `npx prisma migrate deploy` then `npx prisma generate`.
 New events (and any event without an explicit setting) use `INBUILT_ONLY`: camera scanner in the app, hardware scanners and manual entry blocked until the organiser switches to Universal. Changed: Prisma defaults for `EventScannerSettings.mode` and `TicketGenerationBatch.scannerMode`, the code fallbacks (`validate.ts`, `service.ts`, `scanner-settings.actions.ts`, the ticket preview route, the `TicketScanner` prop), the "(default)" label in the Scanner mode form, and the homepage showcase.
 
 Migration `20261118120000_scanner_default_inbuilt` first pins every existing event that has no setting to `UNIVERSAL` (so live events keep working with hardware scanners), then changes the column defaults. Deploy: `npx prisma migrate deploy` then `npx prisma generate`.
+
+## Staff invitation flow (invite link → account → team events)
+
+1. Organizer invites by email (**Dashboard → Staff**). The email links to `/staff/accept?token=…`.
+2. **Not signed in:** the page does *not* bounce to a generic login. It shows who invited you, the role and scope, and one clear next step: a new person picks a name + password right there (email locked to the invited address); someone who already has an account is sent to sign-in with the email pre-filled and a return to this invitation.
+3. **Invited sign-up needs no verification email.** `signUpWithInviteAction` only works with a live, single-use token, creates the account for exactly the invited address and stores it as verified (the invitation email already proved the mailbox) via `src/lib/auth-invite-context.ts`. Normal sign-ups are unchanged. Covered by `tests/invite-signup-auth.test.ts`.
+4. **Signed in as the invited address:** the team is joined automatically, then scanners land on `/dashboard/scanner` and managers on `/dashboard/events`. Signed in as a different address: a clear message with "Sign out and continue".
+5. `?redirectTo=` is now honoured end to end (login, register, verification link, magic link, Google/Facebook, and the middleware for already-signed-in users) and is validated by `src/lib/safe-redirect.ts` (same-origin paths only — this also closes an open redirect that existed on the login form).
+6. **Team members stay ORDINARY** (`User.role`/`subRole` never change, by design — authority comes only from `OrganizerStaff`). The UI no longer keys off `subRole` for them: the sidebar shows *Team Events* (+ *Scanner* / *Physical Tickets* when a membership allows it), the dashboard home shows a *Your teams* card, and `/dashboard/events` lists the events they were assigned (`listStaffEvents`, no sales/buyer data). Managers with `MANAGE_EVENTS` can open the edit page; order/buyer/rating data is stripped from what is sent to them.
+
+Known limitation: a person who registered earlier but never verified their email still goes through "Resend verification" once; the link they receive returns them to the invitation.

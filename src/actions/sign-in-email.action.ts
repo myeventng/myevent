@@ -4,6 +4,7 @@ import { auth, ErrorCode } from '@/lib/auth';
 import { headers } from 'next/headers';
 import { APIError } from 'better-auth/api';
 import { redirect } from 'next/navigation';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 
 export async function signInEmailAction(formData: FormData) {
   const email = String(formData.get('email'));
@@ -11,6 +12,9 @@ export async function signInEmailAction(formData: FormData) {
 
   const password = String(formData.get('password'));
   if (!password) return { error: 'Please enter your password' };
+
+  // Where the user was headed (e.g. a staff invitation). Re-validated here: it comes from the client.
+  const redirectTo = safeRedirectPath(String(formData.get('redirectTo') ?? ''));
 
   try {
     const result = await auth.api.signInEmail({
@@ -27,7 +31,11 @@ export async function signInEmailAction(formData: FormData) {
       console.dir(err, { depth: 5 });
       switch (errCode) {
         case 'EMAIL_NOT_VERIFIED':
-          redirect('/auth/verify?error=email_not_verified');
+          redirect(
+            `/auth/verify?error=email_not_verified${
+              redirectTo ? `&redirectTo=${encodeURIComponent(redirectTo)}` : ''
+            }`
+          );
         default:
           return { error: err.message };
       }

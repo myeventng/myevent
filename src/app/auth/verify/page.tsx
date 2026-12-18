@@ -5,7 +5,7 @@ import { redirect } from 'next/navigation';
 import { getServerSideAuth } from '@/lib/auth-server';
 
 interface PageProps {
-  searchParams: Promise<{ error: string }>;
+  searchParams: Promise<{ error: string; redirectTo?: string }>;
 }
 
 export default async function VerifyEmailPage({ searchParams }: PageProps) {
@@ -87,7 +87,7 @@ export default async function VerifyEmailPage({ searchParams }: PageProps) {
       </div>
 
       <div className="mt-6">
-        <SendVerificationEmailForm />
+        <SendVerificationEmailForm redirectTo={params?.redirectTo} />
       </div>
     </div>
   );

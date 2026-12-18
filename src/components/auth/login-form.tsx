@@ -18,6 +18,7 @@ import {
   ArrowLeftIcon,
 } from 'lucide-react';
 import Link from 'next/link';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 
 export const LoginForm = () => {
   const [isPending, setIsPending] = useState(false);
@@ -28,7 +29,10 @@ export const LoginForm = () => {
   const searchParams = useSearchParams();
   const { data: session } = useSession();
 
-  const redirectTo = searchParams.get('redirectTo') || '/events';
+  // Validated: only same-origin paths (no open redirect, no bounce back into an auth screen).
+  const redirectTo = safeRedirectPath(searchParams.get('redirectTo')) ?? '/events';
+  // Pre-filled when arriving from an invitation (the address the invite was sent to).
+  const prefillEmail = searchParams.get('email') ?? '';
 
   useEffect(() => {
     setMounted(true);
@@ -47,6 +51,7 @@ export const LoginForm = () => {
     setIsPending(true);
 
     const formData = new FormData(evt.currentTarget);
+    formData.set('redirectTo', redirectTo);
     const { error } = await signInEmailAction(formData);
 
     if (error) {
@@ -104,6 +109,7 @@ export const LoginForm = () => {
               id="email"
               name="email"
               placeholder="you@example.com"
+              defaultValue={prefillEmail}
               className="pl-10 bg-gray-800 border-gray-700 text-white placeholder:text-gray-500 focus:ring-purple-500 focus:border-purple-500"
               required
               disabled={isPending}

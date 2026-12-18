@@ -8,8 +8,9 @@ import { useRouter } from 'next/navigation';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { MailIcon } from 'lucide-react';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 
-export const SendVerificationEmailForm = () => {
+export const SendVerificationEmailForm = ({ redirectTo }: { redirectTo?: string | null }) => {
   const [isPending, setIsPending] = useState(false);
   const router = useRouter();
 
@@ -24,7 +25,7 @@ export const SendVerificationEmailForm = () => {
 
     await sendVerificationEmail({
       email,
-      callbackURL: '/auth/verify',
+      callbackURL: safeRedirectPath(redirectTo) ?? '/auth/verify',
       fetchOptions: {
         onRequest: () => {
           setIsPending(true);

@@ -5,10 +5,11 @@ import { toast } from 'sonner';
 import { RefreshCwIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { sendVerificationEmail } from '@/lib/auth-client';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 
 const COOLDOWN_SECONDS = 60;
 
-export const ResendVerificationButton = ({ email }: { email: string }) => {
+export const ResendVerificationButton = ({ email, redirectTo }: { email: string; redirectTo?: string | null }) => {
   const [isPending, setIsPending] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(COOLDOWN_SECONDS);
 
@@ -22,7 +23,7 @@ export const ResendVerificationButton = ({ email }: { email: string }) => {
   async function handleResend() {
     await sendVerificationEmail({
       email,
-      callbackURL: '/auth/verify',
+      callbackURL: safeRedirectPath(redirectTo) ?? '/auth/verify',
       fetchOptions: {
         onRequest: () => setIsPending(true),
         onResponse: () => setIsPending(false),

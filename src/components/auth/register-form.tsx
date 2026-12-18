@@ -16,7 +16,13 @@ import {
   UserIcon,
 } from 'lucide-react';
 
-export const RegisterForm = () => {
+export const RegisterForm = ({
+  redirectTo,
+  defaultEmail = '',
+}: {
+  redirectTo?: string | null;
+  defaultEmail?: string;
+}) => {
   const [isPending, setIsPending] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const router = useRouter();
@@ -27,6 +33,8 @@ export const RegisterForm = () => {
     setIsPending(true);
 
     const formData = new FormData(evt.currentTarget);
+    // Where the verification link should bring them back to (validated again server-side).
+    if (redirectTo) formData.set('redirectTo', redirectTo);
 
     const { error, email } = await signUpEmailAction(formData);
 
@@ -36,7 +44,9 @@ export const RegisterForm = () => {
     } else {
       toast.success('Account created. Check your email to verify it.');
       router.push(
-        `/auth/register/success?email=${encodeURIComponent(email ?? '')}`
+        `/auth/register/success?email=${encodeURIComponent(email ?? '')}${
+          redirectTo ? `&redirectTo=${encodeURIComponent(redirectTo)}` : ''
+        }`
       );
     }
   }
@@ -69,6 +79,7 @@ export const RegisterForm = () => {
             type="email"
             id="email"
             name="email"
+            defaultValue={defaultEmail}
             className="pl-10 bg-gray-800 border-gray-700 text-white placeholder:text-gray-500 focus:ring-purple-500 focus:border-purple-500"
             required
           />

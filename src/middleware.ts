@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { safeRedirectPath } from '@/lib/safe-redirect';
 
 const protectedRoutes = ['/dashboard', '/admin'];
 const authRoutes = [
@@ -135,7 +136,9 @@ export async function middleware(req: NextRequest) {
 
     // Auth route redirect for logged-in users
     if (isOnAuthRoute && isLoggedIn) {
-      return NextResponse.redirect(new URL('/events', req.url));
+      // Honour a validated ?redirectTo= (e.g. a staff invitation) instead of always /events.
+      const dest = safeRedirectPath(nextUrl.searchParams.get('redirectTo')) ?? '/events';
+      return NextResponse.redirect(new URL(dest, req.url));
     }
 
     return NextResponse.next();

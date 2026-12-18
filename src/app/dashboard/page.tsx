@@ -6,6 +6,8 @@ import { getOrganizerStats } from "@/actions/ticket.actions";
 import { Badge } from "@/components/ui/badge";
 import { getMyEffectiveCommissionPercent } from "@/actions/commission.actions";
 import { redirect } from "next/navigation";
+import { getStaffSummary } from "@/lib/staff/access";
+import { StaffTeamsCard } from "@/components/dashboard/staff/staff-teams-card";
 
 async function getInitialData() {
   try {
@@ -79,9 +81,13 @@ export default async function Dashboard() {
     );
   }
 
-  // Default: render user tickets page for ordinary users
+  // Default: render user tickets page for ordinary users. If they've been invited onto an
+  // organizer's team, say so up front (membership never changes their own account type).
+  const staffSummary = await getStaffSummary(session.user.id);
+
   return (
     <DashboardLayout session={session}>
+      <StaffTeamsCard summary={staffSummary} />
       <UserTicketsPage />
     </DashboardLayout>
   );

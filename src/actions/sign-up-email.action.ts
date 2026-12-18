@@ -2,6 +2,7 @@
 
 import { auth, ErrorCode } from "@/lib/auth";
 import { APIError } from "better-auth/api";
+import { safeRedirectPath } from "@/lib/safe-redirect";
 
 export async function signUpEmailAction(formData: FormData) {
   const name = String(formData.get("name"));
@@ -15,12 +16,16 @@ export async function signUpEmailAction(formData: FormData) {
   const password = String(formData.get("password"));
   if (!password) return { error: "Please enter your password" };
 
+  // Where the verification link should land afterwards (e.g. back into a staff invitation).
+  const callbackURL = safeRedirectPath(String(formData.get("redirectTo") ?? "")) ?? undefined;
+
   try {
     await auth.api.signUpEmail({
       body: {
         name,
         email,
         password,
+        ...(callbackURL ? { callbackURL } : {}),
       },
     });
 

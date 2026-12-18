@@ -45,6 +45,8 @@ import {
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
+import { getMyStaffSummaryAction } from '@/actions/staff.actions';
+import type { StaffSummary } from '@/lib/staff/access';
 
 interface SidebarProps {
   user: AuthUser;
@@ -69,8 +71,24 @@ export function Sidebar({
   onMobileClose,
 }: SidebarProps) {
   const [expandedSections, setExpandedSections] = useState<string[]>([]);
+  const [staff, setStaff] = useState<StaffSummary | null>(null);
   const pathname = usePathname();
   const isAdminDashboard = pathname.startsWith('/admin');
+
+  // Team membership never changes a user's own role (they stay "ordinary"), so the menu can't be
+  // derived from subRole. Ask the server which teams this user is on — fresh on every page, so the
+  // links appear right after an invitation is accepted (the session cookie is cached for minutes).
+  const mayBeTeamMember = !isAdminDashboard && user.role === 'USER' && user.subRole !== 'ORGANIZER';
+  useEffect(() => {
+    if (!mayBeTeamMember) return;
+    let cancelled = false;
+    getMyStaffSummaryAction().then((r) => {
+      if (!cancelled && r.success) setStaff(r.data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mayBeTeamMember, pathname]);
 
   // Close sidebar on ESC key
   useEffect(() => {
@@ -449,12 +467,47 @@ export function Sidebar({
   const userIsOrganizer = isOrganizer(user);
   const isAdmin = user.role === 'ADMIN';
 
+  // Invited team members: only what their membership grants (scanner / physical tickets are
+  // shown only when some membership allows them; the pages re-check on the server).
+  const isTeamMember = mayBeTeamMember && !!staff && staff.teams.length > 0;
+  const teamNavItems: NavItem[] = isTeamMember
+    ? [
+        {
+          title: 'Team Events',
+          href: '/dashboard/events',
+          icon: <Calendar className="w-5 h-5" />,
+        },
+        ...(staff!.can.scan
+          ? [
+              {
+                title: 'Scanner',
+                href: '/dashboard/scanner',
+                icon: <ScanQrCode className="w-5 h-5" />,
+              },
+            ]
+          : []),
+        ...(staff!.can.generate
+          ? [
+              {
+                title: 'Physical Tickets',
+                href: '/dashboard/ticket-generation',
+                icon: <Printer className="w-5 h-5" />,
+              },
+            ]
+          : []),
+      ]
+    : [];
+
   // FIXED: Admin users should NOT see organizer items
   const navItems = isAdminDashboard
     ? adminNavItems
     : [
-        ...userNavItems,
+        // "My Events" is the organizer's own list; team members get "Team Events" instead.
+        ...(isTeamMember
+          ? userNavItems.filter((item) => item.title !== 'My Events')
+          : userNavItems),
         ...(userIsOrganizer && !isAdmin ? organizerNavItems : []),
+        ...teamNavItems,
       ];
 
   const getSectionId = (item: NavItem) => {
@@ -608,7 +661,7 @@ export function Sidebar({
                 <p className="text-xs text-gray-500 truncate">{user.email}</p>
                 {/* Show user role for debugging */}
                 <p className="text-xs text-blue-500">
-                  {user.role} - {user.subRole}
+                  {isTeamMember ? 'Team member' : `${user.role} - ${user.subRole}`}
                 </p>
               </div>
             </div>
