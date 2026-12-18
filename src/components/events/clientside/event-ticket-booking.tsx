@@ -47,6 +47,8 @@ interface EventTicketBookingProps {
     endDateTime?: string;
     slug: string;
     attendeeLimit?: number;
+    // Organizer opt-in: after the start, say tickets are sold at the gate instead of "sales closed".
+    gateSalesEnabled?: boolean;
     venue?: {
       name: string;
       city?: {
@@ -286,13 +288,35 @@ export function EventTicketBooking({
   const isEventFull =
     event.attendeeLimit && currentAttendees >= event.attendeeLimit;
 
+  // The page only renders this card until the event ends, so "past" here means "started": online sales
+  // are closed, and the organizer can opt in to telling visitors tickets are sold at the gate.
   if (isEventPast) {
+    const ended = !!event.endDateTime && new Date(event.endDateTime).getTime() < Date.now();
+    if (event.gateSalesEnabled && !ended) {
+      return (
+        <Card className="sticky top-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Ticket className="h-5 w-5" />
+              Tickets at the gate
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <p className="text-sm text-muted-foreground">
+              This event is under way. Online sales have closed, but tickets are available to buy at the gate.
+            </p>
+          </CardContent>
+        </Card>
+      );
+    }
     return (
       <Card className="sticky top-6">
         <CardContent className="p-6">
           <Alert>
             <AlertCircle className="h-4 w-4" />
-            <AlertDescription>This event has already ended.</AlertDescription>
+            <AlertDescription>
+              {ended ? 'This event has already ended.' : 'This event has started, so online ticket sales have closed.'}
+            </AlertDescription>
           </Alert>
         </CardContent>
       </Card>

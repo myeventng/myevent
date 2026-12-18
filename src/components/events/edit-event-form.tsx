@@ -120,6 +120,8 @@ interface EditEventFormProps {
   isEditing?: boolean;
   userRole?: string;
   userSubRole?: string;
+  /** Team member editing an event that has already started: date/time, prices and ticket types are read-only. */
+  staffLocked?: boolean;
 }
 
 export function EditEventForm({
@@ -127,6 +129,7 @@ export function EditEventForm({
   isEditing = true,
   userRole = "USER",
   userSubRole = "ORDINARY",
+  staffLocked = false,
 }: EditEventFormProps) {
   const eventData = initialData;
   const router = useRouter();
@@ -542,14 +545,22 @@ export function EditEventForm({
           }
         }
 
-        // Handle standard event ticket types
+        // Handle standard event ticket types. Each action reports success/failure (a team member can be
+        // refused, e.g. prices are locked once the event starts), so surface that instead of ignoring it.
+        const ticketProblems: string[] = [];
+        let ticketsSentForReview = false;
+        const track = (r: { success: boolean; message?: string; sentForReview?: boolean } | undefined) => {
+          if (!r) return;
+          if (!r.success) ticketProblems.push(r.message || "A ticket change was not saved.");
+          else if (r.sentForReview) ticketsSentForReview = true;
+        };
         if (isStandardEvent) {
           try {
             // Delete removed ticket types
             for (const deletedId of deletedTicketTypes) {
               if (!deletedId.startsWith("temp-")) {
                 console.log("Deleting ticket type:", deletedId);
-                await deleteTicketType(deletedId);
+                track(await deleteTicketType(deletedId));
               }
             }
 
@@ -560,7 +571,7 @@ export function EditEventForm({
               if (ticketType.id && !ticketType.id.startsWith("temp-")) {
                 // Update existing
                 console.log("Updating ticket type:", ticketType.id);
-                await updateTicketType({
+                track(await updateTicketType({
                   id: ticketType.id,
                   eventId,
                   name: ticketType.name,
@@ -570,17 +581,17 @@ export function EditEventForm({
                   ...(ticketType.physicalQuantity !== ticketType.physicalQuantityOriginal
                     ? { physicalQuantity: parseInt((ticketType.physicalQuantity ?? 0).toString(), 10) }
                     : {}),
-                });
+                }));
               } else {
                 // Create new
                 console.log("Creating new ticket type");
-                await createTicketType({
+                track(await createTicketType({
                   eventId,
                   name: ticketType.name,
                   price: parseFloat(ticketType.price.toString()),
                   quantity: parseInt(ticketType.quantity.toString(), 10),
                   physicalQuantity: parseInt((ticketType.physicalQuantity ?? 0).toString(), 10),
-                });
+                }));
               }
             }
           } catch (ticketError) {
@@ -589,7 +600,18 @@ export function EditEventForm({
           }
         }
 
-        toast.success(result.message || "Event updated successfully");
+        if (ticketProblems.length > 0) {
+          toast.error(
+            `Event details were saved, but some ticket changes were not: ${Array.from(new Set(ticketProblems)).join(" ")}`,
+          );
+        } else {
+          toast.success(result.message || "Event updated successfully");
+        }
+        if (ticketsSentForReview) {
+          toast.info(
+            "Ticket prices or ticket types changed, so this event is back in review and hidden from the public site until it is approved.",
+          );
+        }
         const redirectPath =
           userRole === "ADMIN" && ["STAFF", "SUPER_ADMIN"].includes(userSubRole)
             ? "/admin/dashboard/events"
@@ -637,6 +659,7 @@ export function EditEventForm({
         return (
           <EventSchedule
             formData={formData}
+            lockSchedule={staffLocked}
             updateFormData={updateFormData}
             onNext={handleNext}
             onPrevious={handlePrevious}
@@ -674,6 +697,7 @@ export function EditEventForm({
           return (
             <EventTickets
               formData={formData}
+              lockPricing={staffLocked}
               ticketTypes={ticketTypes}
               setTicketTypes={(tickets, deleted) =>
                 handleTicketTypeChange(tickets, deleted)

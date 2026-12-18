@@ -4,6 +4,7 @@ import { EditEventForm } from '@/components/events/edit-event-form';
 import { getEventById } from '@/actions/event.actions';
 import { getServerSideAuth } from '@/lib/auth-server';
 import { can, resolveEventAccess } from '@/lib/staff/access';
+import { hasEventStarted } from '@/lib/event-status';
 
 interface OrganizerEditEventPageProps {
   params: Promise<{
@@ -75,6 +76,7 @@ export default async function OrganizerEditEventPage({
         isEditing={true}
         userRole={session.user.role}
         userSubRole={session.user.subRole}
+        staffLocked={isTeamEditor && hasEventStarted(event)}
       />
     </DashboardLayout>
   );

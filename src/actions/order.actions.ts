@@ -156,7 +156,10 @@ export async function initiateOrder(
     }
 
     if (new Date(event.startDateTime) < new Date()) {
-      return { success: false, message: "Cannot book tickets for past events" };
+      return {
+        success: false,
+        message: "Online ticket sales closed when this event started",
+      };
     }
 
     // Validate ticket selections

@@ -68,6 +68,8 @@ type FormValues = z.infer<typeof formSchema>;
 
 interface EventScheduleProps {
   formData: any;
+  /** Team member editing after the event started: start and end cannot change. */
+  lockSchedule?: boolean;
   updateFormData: (data: Partial<FormValues>) => void;
   onNext: () => void;
   onPrevious: () => void;
@@ -75,6 +77,7 @@ interface EventScheduleProps {
 
 export function EventSchedule({
   formData,
+  lockSchedule = false,
   updateFormData,
   onNext,
   onPrevious,
@@ -195,6 +198,11 @@ export function EventSchedule({
 
       <Form {...form}>
         <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
+          {lockSchedule && (
+            <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
+              This event has started, so its date and time are locked. Only the event owner can change them.
+            </p>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {/* Start Date and Time */}
             <div className="space-y-4">
@@ -207,6 +215,7 @@ export function EventSchedule({
                     <DatePicker
                       date={field.value}
                       onSelect={handleStartDateChange}
+                      disabled={lockSchedule}
                     />
                     <FormDescription>
                       The date when your event starts.
@@ -225,6 +234,7 @@ export function EventSchedule({
                     <FormControl>
                       <Input
                         type="time"
+                        disabled={lockSchedule}
                         value={safeFormat(field.value, 'HH:mm')}
                         onChange={(e) => {
                           // Empty/partial value while typing -> ignore, keep last valid date
@@ -268,6 +278,7 @@ export function EventSchedule({
                     <DatePicker
                       date={field.value}
                       onSelect={handleEndDateChange}
+                      disabled={lockSchedule}
                     />
                     <FormDescription>
                       The date when your event ends.
@@ -286,6 +297,7 @@ export function EventSchedule({
                     <FormControl>
                       <Input
                         type="time"
+                        disabled={lockSchedule}
                         value={safeFormat(field.value, 'HH:mm')}
                         onChange={(e) => {
                           const newEnd = applyTimeString(

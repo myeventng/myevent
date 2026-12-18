@@ -20,3 +20,8 @@ export function eventEndInstant(e: EventTimes): Date {
 export function hasEventEnded(e: EventTimes, now: Date = new Date()): boolean {
   return now.getTime() > eventEndInstant(e).getTime();
 }
+
+/** True from the moment the event starts (inclusive). Online sales and staff schedule/price edits key off this. */
+export function hasEventStarted(e: Pick<EventTimes, 'startDateTime'>, now: Date = new Date()): boolean {
+  return now.getTime() >= new Date(e.startDateTime).getTime();
+}

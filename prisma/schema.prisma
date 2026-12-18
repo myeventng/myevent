@@ -885,6 +885,9 @@ model Event {
 
   isCancelled     Boolean?        @default(false)
   publishedStatus PublishedStatus @default(DRAFT)
+  // Organizer opt-in. Once the event has started, online sales are closed; when this is on the event page
+  // tells visitors tickets are sold at the gate instead of saying sales are over. Display only.
+  gateSalesEnabled Boolean        @default(false)
   Notification    Notification[]
 
   eventType EventType @default(STANDARD)

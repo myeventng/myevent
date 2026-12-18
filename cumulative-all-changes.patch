@@ -1,0 +1,3486 @@
+diff --git a/IMPLEMENTATION_NOTES.md b/IMPLEMENTATION_NOTES.md
+index 06644da..2546f60 100644
+--- a/IMPLEMENTATION_NOTES.md
++++ b/IMPLEMENTATION_NOTES.md
+@@ -182,3 +182,34 @@ Deploy: `npx prisma migrate deploy` then `npx prisma generate`.
+ New events (and any event without an explicit setting) use `INBUILT_ONLY`: camera scanner in the app, hardware scanners and manual entry blocked until the organiser switches to Universal. Changed: Prisma defaults for `EventScannerSettings.mode` and `TicketGenerationBatch.scannerMode`, the code fallbacks (`validate.ts`, `service.ts`, `scanner-settings.actions.ts`, the ticket preview route, the `TicketScanner` prop), the "(default)" label in the Scanner mode form, and the homepage showcase.
+ 
+ Migration `20261118120000_scanner_default_inbuilt` first pins every existing event that has no setting to `UNIVERSAL` (so live events keep working with hardware scanners), then changes the column defaults. Deploy: `npx prisma migrate deploy` then `npx prisma generate`.
++
++## Staff invitation flow (invite link → account → team events)
++
++1. Organizer invites by email (**Dashboard → Staff**). The email links to `/staff/accept?token=…`.
++2. **Not signed in:** the page does *not* bounce to a generic login. It shows who invited you, the role and scope, and one clear next step: a new person picks a name + password right there (email locked to the invited address); someone who already has an account is sent to sign-in with the email pre-filled and a return to this invitation.
++3. **Invited sign-up needs no verification email.** `signUpWithInviteAction` only works with a live, single-use token, creates the account for exactly the invited address and stores it as verified (the invitation email already proved the mailbox) via `src/lib/auth-invite-context.ts`. Normal sign-ups are unchanged. Covered by `tests/invite-signup-auth.test.ts`.
++4. **Signed in as the invited address:** the team is joined automatically, then scanners land on `/dashboard/scanner` and managers on `/dashboard/events`. Signed in as a different address: a clear message with "Sign out and continue".
++5. `?redirectTo=` is now honoured end to end (login, register, verification link, magic link, Google/Facebook, and the middleware for already-signed-in users) and is validated by `src/lib/safe-redirect.ts` (same-origin paths only — this also closes an open redirect that existed on the login form).
++6. **Team members stay ORDINARY** (`User.role`/`subRole` never change, by design — authority comes only from `OrganizerStaff`). The UI no longer keys off `subRole` for them: the sidebar shows *Team Events* (+ *Scanner* / *Physical Tickets* when a membership allows it), the dashboard home shows a *Your teams* card, and `/dashboard/events` lists the events they were assigned (`listStaffEvents`, no sales/buyer data). Managers with `MANAGE_EVENTS` can open the edit page; order/buyer/rating data is stripped from what is sent to them.
++
++Known limitation: a person who registered earlier but never verified their email still goes through "Resend verification" once; the link they receive returns them to the invitation.
++
++
++## Gate sales notice and team-member edit rules
++
++**Deploy:** one new column, so run `npx prisma migrate deploy` (migration `20261218120000_event_gate_sales`, adds `Event.gateSalesEnabled BOOLEAN NOT NULL DEFAULT false`). `npm run dev`/`build` already run `prisma generate`. Existing events are unaffected (default off).
++
++**"Buy tickets at the gate" (organizer opt-in, per event, default off)**
++- Online sales still close the moment the event starts (`initiateOrder`, unchanged rule; its message now says so instead of "past events").
++- Owner/admin toggle: *Scanner & gate settings* page (`/dashboard/events/:id/scanner-settings`), ticketed events only, audit-logged (`EVENT_GATE_SALES`).
++- When ON, from the start until the end the event page shows "Tickets at the gate" instead of "online ticket sales have closed", including when online stock is sold out (the "Sold Out" card is suppressed then). After the end it says the event ended. It is display only: to actually sell at the door, generate physical tickets (allowed until the event ends).
++- The booking card no longer says "This event has already ended" during a live show.
++
++**Team members (staff Managers with MANAGE_EVENTS)** - rules live in `src/lib/staff/event-edit-policy.ts` and are enforced server-side:
++- Small edits (description, images, venue text...) on a PUBLISHED event keep it PUBLISHED.
++- Changing the date/time, or a ticket price, or adding/removing a ticket type, sends a live event back to PENDING_REVIEW (it leaves the public site until an admin approves it).
++- Once the event has started: date/time, prices and the set of ticket types are locked for staff. Name and quantity can still be changed. The edit form shows the fields as locked.
++- Organizers (owners) and admins are not affected by any of this; an owner's own edits still go to review as before.
++- Fixes found on the way: ticket-type actions previously rejected team members outright, so a manager's price edits were silently dropped while the form said "updated successfully". They are now allowed under the rules above, and the form reports any ticket change that was refused. A user who is an organizer in their own right but also a team member on someone else's event can now edit it as a team member.
++
++Not verified: DB-backed integration tests and a browser run (no database or browser in the build sandbox). The unit tests mock the database and auth.
+diff --git a/prisma/migrations/20261218120000_event_gate_sales/migration.sql b/prisma/migrations/20261218120000_event_gate_sales/migration.sql
+new file mode 100644
+index 0000000..50e0894
+--- /dev/null
++++ b/prisma/migrations/20261218120000_event_gate_sales/migration.sql
+@@ -0,0 +1,3 @@
++-- Organizer opt-in: show "buy tickets at the gate" on the event page once online sales have closed.
++-- Default false = behaviour unchanged for every existing event.
++ALTER TABLE "Event" ADD COLUMN "gateSalesEnabled" BOOLEAN NOT NULL DEFAULT false;
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 5749caa..bac0471 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -885,6 +885,9 @@ model Event {
+ 
+   isCancelled     Boolean?        @default(false)
+   publishedStatus PublishedStatus @default(DRAFT)
++  // Organizer opt-in. Once the event has started, online sales are closed; when this is on the event page
++  // tells visitors tickets are sold at the gate instead of saying sales are over. Display only.
++  gateSalesEnabled Boolean        @default(false)
+   Notification    Notification[]
+ 
+   eventType EventType @default(STANDARD)
+diff --git a/src/actions/event.actions.ts b/src/actions/event.actions.ts
+index e76b54b..987457f 100644
+--- a/src/actions/event.actions.ts
++++ b/src/actions/event.actions.ts
+@@ -5,6 +5,8 @@ import { revalidatePath } from "next/cache";
+ import { prisma } from "@/lib/prisma";
+ import { validateAndMeasureShareImage, validateAndMeasureMobileImage, ShareImageError } from "@/lib/share-image-server";
+ import { resolveEventAccess, can } from "@/lib/staff/access";
++import { hasEventStarted } from "@/lib/event-status";
++import { scheduleChanged, staffEventStatus, SCHEDULE_LOCKED_MESSAGE } from "@/lib/staff/event-edit-policy";
+ import { auth } from "@/lib/auth";
+ import { headers } from "next/headers";
+ import {
+@@ -320,7 +322,9 @@ export async function createEvent(data: any): Promise<ActionResponse<any>> {
+ // Type-specific updates (voting contests, invite-only) are handled by specialized actions
+ export async function updateEvent(data: any): Promise<ActionResponse<any>> {
+   // Organizer-scoped staff (Manager with MANAGE_EVENTS on this event) may edit event details.
+-  // They can never change ownership, and anything they submit goes to review like an organizer's edit.
++  // They can never change ownership. A manager's small edits keep a live event live; a date change
++  // (or a price change, in ticket.actions) sends it back to review, and none of that is possible once
++  // the event has started.
+   let staffEditing = false;
+   let permissionCheck = await validateUserPermission();
+   if (!permissionCheck.success) {
+@@ -356,13 +360,33 @@ export async function updateEvent(data: any): Promise<ActionResponse<any>> {
+     }
+ 
+     if (!isAdmin && existingEvent.userId !== userId) {
+-      return {
+-        success: false,
+-        message: "You can only update events that you created",
+-      };
++      // Someone who is an organizer in their own right can still be a team member on another
++      // organizer's event; the DB-backed access check decides, never anything the client sent.
++      const session = await auth.api.getSession({ headers: await headers() });
++      const access = session
++        ? await resolveEventAccess({ id: session.user.id, role: session.user.role as string }, data.id)
++        : null;
++      if (access?.via === "STAFF" && can(access, "MANAGE_EVENTS") && access.organizerId === existingEvent.userId) {
++        staffEditing = true;
++      } else {
++        return {
++          success: false,
++          message: "You can only update events that you created",
++        };
++      }
+     }
+     void staffEditing; // ownership is never taken from client input; `userId` above is the resolved organizer
+ 
++    // Team members may not move the date/time once the event has started (checked here, not just in the
++    // form). Before the start a schedule change is allowed but sends the event back to review (below).
++    const scheduleMoved = scheduleChanged(existingEvent, {
++      startDateTime: data.startDateTime,
++      endDateTime: data.endDateTime,
++    });
++    if (staffEditing && scheduleMoved && hasEventStarted(existingEvent)) {
++      return { success: false, message: SCHEDULE_LOCKED_MESSAGE };
++    }
++
+     // Share image: undefined = leave as is, null/"" = remove, string = replace (validated server-side).
+     let shareData: { shareImageUrl: string | null; shareImageWidth: number | null; shareImageHeight: number | null } | undefined;
+     if (data.shareImageUrl === null || data.shareImageUrl === "") {
+@@ -400,6 +424,14 @@ export async function updateEvent(data: any): Promise<ActionResponse<any>> {
+     let publishedStatus: PublishedStatus;
+     if (isAdmin) {
+       publishedStatus = data.publishedStatus || "PUBLISHED";
++    } else if (staffEditing) {
++      // A manager's small edits (description, images, ...) keep a live event live; only a date/time
++      // change (or a price change, handled in ticket.actions) sends it back for review.
++      publishedStatus = staffEventStatus({
++        existing: existingEvent.publishedStatus,
++        requested: data.publishedStatus,
++        scheduleChanged: scheduleMoved,
++      }) as PublishedStatus;
+     } else {
+       publishedStatus =
+         data.publishedStatus === "DRAFT" ? "DRAFT" : "PENDING_REVIEW";
+diff --git a/src/actions/order.actions.ts b/src/actions/order.actions.ts
+index 0157af7..e6d1c72 100644
+--- a/src/actions/order.actions.ts
++++ b/src/actions/order.actions.ts
+@@ -156,7 +156,10 @@ export async function initiateOrder(
+     }
+ 
+     if (new Date(event.startDateTime) < new Date()) {
+-      return { success: false, message: "Cannot book tickets for past events" };
++      return {
++        success: false,
++        message: "Online ticket sales closed when this event started",
++      };
+     }
+ 
+     // Validate ticket selections
+diff --git a/src/actions/scanner-settings.actions.ts b/src/actions/scanner-settings.actions.ts
+index 2ae95eb..bff9700 100644
+--- a/src/actions/scanner-settings.actions.ts
++++ b/src/actions/scanner-settings.actions.ts
+@@ -15,16 +15,16 @@ async function actorOrThrow() {
+   return { id: session.user.id, role: session.user.role as string };
+ }
+ 
+-export async function getScannerSettings(eventId: string): Promise<Result<{ mode: 'INBUILT_ONLY' | 'UNIVERSAL'; canEdit: boolean; eventTitle: string }>> {
++export async function getScannerSettings(eventId: string): Promise<Result<{ mode: 'INBUILT_ONLY' | 'UNIVERSAL'; canEdit: boolean; eventTitle: string; eventType: string; gateSalesEnabled: boolean }>> {
+   try {
+     const actor = await actorOrThrow();
+     const access = await resolveEventAccess(actor, eventId);
+     if (!can(access, 'SCAN_TICKETS') && !can(access, 'MANAGE_EVENTS')) throw new AccessDeniedError();
+     const [s, ev] = await Promise.all([
+       prisma.eventScannerSettings.findUnique({ where: { eventId }, select: { mode: true } }),
+-      prisma.event.findUnique({ where: { id: eventId }, select: { title: true } }),
++      prisma.event.findUnique({ where: { id: eventId }, select: { title: true, eventType: true, gateSalesEnabled: true } }),
+     ]);
+-    return { success: true, data: { mode: s?.mode ?? 'INBUILT_ONLY', canEdit: access!.via === 'OWNER' || access!.via === 'ADMIN', eventTitle: ev?.title ?? '' } };
++    return { success: true, data: { mode: s?.mode ?? 'INBUILT_ONLY', canEdit: access!.via === 'OWNER' || access!.via === 'ADMIN', eventTitle: ev?.title ?? '', eventType: ev?.eventType ?? 'STANDARD', gateSalesEnabled: ev?.gateSalesEnabled ?? false } };
+   } catch (e) {
+     return { success: false, message: e instanceof AccessDeniedError ? e.message : 'Could not load scanner settings' };
+   }
+@@ -54,3 +54,30 @@ export async function saveScannerSettings(input: { eventId: string; mode: 'INBUI
+     return { success: false, message: 'Something went wrong. Please try again.' };
+   }
+ }
++
++/**
++ * Owner/admin only. Display-only switch: once the event has started online sales are closed either way;
++ * when this is on, the event page tells visitors tickets are sold at the gate. Default off.
++ */
++export async function saveGateSales(input: { eventId: string; enabled: boolean }): Promise<Result> {
++  try {
++    const actor = await actorOrThrow();
++    const v = z.object({ eventId: z.string().min(1), enabled: z.boolean() }).parse(input);
++    await requireEventOwnerOrAdmin(actor, v.eventId);
++    const before = await prisma.event.findUnique({ where: { id: v.eventId }, select: { slug: true, eventType: true, gateSalesEnabled: true } });
++    if (!before) return { success: false, message: 'Event not found' };
++    if (before.eventType !== 'STANDARD') return { success: false, message: 'Gate sales only apply to ticketed events' };
++    await prisma.$transaction([
++      prisma.event.update({ where: { id: v.eventId }, data: { gateSalesEnabled: v.enabled } }),
++      prisma.auditLog.create({ data: { userId: actor.id, action: 'UPDATE', entity: 'EVENT_GATE_SALES', entityId: v.eventId, oldValues: { gateSalesEnabled: before.gateSalesEnabled }, newValues: { gateSalesEnabled: v.enabled } } }),
++    ]);
++    revalidatePath(`/dashboard/events/${v.eventId}/scanner-settings`);
++    if (before.slug) revalidatePath(`/events/${before.slug}`);
++    return { success: true, data: undefined, message: v.enabled ? 'Gate sales notice turned on' : 'Gate sales notice turned off' };
++  } catch (e) {
++    if (e instanceof AccessDeniedError) return { success: false, message: e.message };
++    if (e instanceof z.ZodError) return { success: false, message: e.issues[0]?.message ?? 'Invalid input' };
++    console.error('saveGateSales', e);
++    return { success: false, message: 'Something went wrong. Please try again.' };
++  }
++}
+diff --git a/src/actions/sign-in-email.action.ts b/src/actions/sign-in-email.action.ts
+index 23a2559..6329738 100644
+--- a/src/actions/sign-in-email.action.ts
++++ b/src/actions/sign-in-email.action.ts
+@@ -4,6 +4,7 @@ import { auth, ErrorCode } from '@/lib/auth';
+ import { headers } from 'next/headers';
+ import { APIError } from 'better-auth/api';
+ import { redirect } from 'next/navigation';
++import { safeRedirectPath } from '@/lib/safe-redirect';
+ 
+ export async function signInEmailAction(formData: FormData) {
+   const email = String(formData.get('email'));
+@@ -12,6 +13,9 @@ export async function signInEmailAction(formData: FormData) {
+   const password = String(formData.get('password'));
+   if (!password) return { error: 'Please enter your password' };
+ 
++  // Where the user was headed (e.g. a staff invitation). Re-validated here: it comes from the client.
++  const redirectTo = safeRedirectPath(String(formData.get('redirectTo') ?? ''));
++
+   try {
+     const result = await auth.api.signInEmail({
+       headers: await headers(),
+@@ -27,7 +31,11 @@ export async function signInEmailAction(formData: FormData) {
+       console.dir(err, { depth: 5 });
+       switch (errCode) {
+         case 'EMAIL_NOT_VERIFIED':
+-          redirect('/auth/verify?error=email_not_verified');
++          redirect(
++            `/auth/verify?error=email_not_verified${
++              redirectTo ? `&redirectTo=${encodeURIComponent(redirectTo)}` : ''
++            }`
++          );
+         default:
+           return { error: err.message };
+       }
+diff --git a/src/actions/sign-up-email.action.ts b/src/actions/sign-up-email.action.ts
+index eb2f30b..6819178 100644
+--- a/src/actions/sign-up-email.action.ts
++++ b/src/actions/sign-up-email.action.ts
+@@ -2,6 +2,7 @@
+ 
+ import { auth, ErrorCode } from "@/lib/auth";
+ import { APIError } from "better-auth/api";
++import { safeRedirectPath } from "@/lib/safe-redirect";
+ 
+ export async function signUpEmailAction(formData: FormData) {
+   const name = String(formData.get("name"));
+@@ -15,12 +16,16 @@ export async function signUpEmailAction(formData: FormData) {
+   const password = String(formData.get("password"));
+   if (!password) return { error: "Please enter your password" };
+ 
++  // Where the verification link should land afterwards (e.g. back into a staff invitation).
++  const callbackURL = safeRedirectPath(String(formData.get("redirectTo") ?? "")) ?? undefined;
++
+   try {
+     await auth.api.signUpEmail({
+       body: {
+         name,
+         email,
+         password,
++        ...(callbackURL ? { callbackURL } : {}),
+       },
+     });
+ 
+diff --git a/src/actions/staff.actions.ts b/src/actions/staff.actions.ts
+index fb28450..965be25 100644
+--- a/src/actions/staff.actions.ts
++++ b/src/actions/staff.actions.ts
+@@ -10,6 +10,9 @@ import { staffInviteEmail } from '@/lib/email/templates/staff-invite-email';
+ import { ROLE_LABELS, ALL_STAFF_PERMISSIONS } from '@/lib/staff/permissions';
+ import * as staff from '@/lib/staff/service';
+ import { StaffError } from '@/lib/staff/service';
++import { getStaffSummary } from '@/lib/staff/access';
++import { inviteVerifiedEmail } from '@/lib/auth-invite-context';
++import { APIError } from 'better-auth/api';
+ 
+ type Result<T = undefined> = { success: true; data: T; message?: string } | { success: false; message: string };
+ 
+@@ -146,13 +149,59 @@ export async function listMyStaffAction() {
+   }
+ }
+ 
+-export async function acceptStaffInviteAction(token: string): Promise<Result<{ organizerName: string }>> {
++export async function acceptStaffInviteAction(token: string): Promise<Result<{ organizerName: string; role: 'MANAGER' | 'SCANNER' }>> {
+   try {
+     const { session } = await actor();
+     const r = await staff.acceptInvite({ id: session.user.id, email: session.user.email }, token);
+     const org = await prisma.user.findUnique({ where: { id: r.organizerId }, select: { name: true, email: true } });
+     revalidatePath('/dashboard');
+-    return { success: true, data: { organizerName: org?.name || org?.email || 'the organizer' }, message: 'You have joined the team' };
++    return { success: true, data: { organizerName: org?.name || org?.email || 'the organizer', role: r.role }, message: 'You have joined the team' };
++  } catch (e) {
++    return fail(e);
++  }
++}
++
++const inviteSignUpSchema = z.object({
++  token: z.string().min(1).max(200),
++  name: z.string().trim().min(2, 'Enter your full name').max(100),
++  password: z.string().min(6, 'Password must be at least 6 characters').max(128),
++});
++
++/**
++ * Create the invited person's account straight from the invitation link and sign them in.
++ * Public (they have no session yet) but gated by the live, single-use invitation token: the
++ * account can only ever be created for the address the organizer invited, and because the
++ * invitation email proved they own that inbox the account is stored as verified — no second
++ * verification email, no lost link. Joining the team is still the separate "accept" step.
++ */
++export async function signUpWithInviteAction(input: z.input<typeof inviteSignUpSchema>): Promise<Result> {
++  try {
++    const v = inviteSignUpSchema.safeParse(input);
++    if (!v.success) return { success: false, message: v.error.issues[0].message };
++    const { token, name, password } = v.data;
++
++    const row = await staff.requirePendingInvite(token);
++    const email = row.email;
++
++    const existing = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } }, select: { id: true } });
++    if (existing) return { success: false, message: 'An account with this email already exists. Sign in to accept the invitation.' };
++
++    // The marker makes the auth layer store this one address as verified (see auth-invite-context.ts).
++    await inviteVerifiedEmail.run({ email }, () => auth.api.signUpEmail({ body: { name, email, password } }));
++    await auth.api.signInEmail({ headers: await headers(), body: { email, password } });
++
++    return { success: true, data: undefined, message: 'Account created' };
++  } catch (e) {
++    if (e instanceof APIError) return { success: false, message: e.message || 'Could not create your account.' };
++    return fail(e);
++  }
++}
++
++/** Teams the signed-in user belongs to as staff, and what they can do — drives the staff navigation. */
++export async function getMyStaffSummaryAction() {
++  try {
++    const { actor: a } = await actor();
++    return { success: true as const, data: await getStaffSummary(a.id) };
+   } catch (e) {
+     return fail(e);
+   }
+diff --git a/src/actions/ticket.actions.ts b/src/actions/ticket.actions.ts
+index 256f65c..736b3fa 100644
+--- a/src/actions/ticket.actions.ts
++++ b/src/actions/ticket.actions.ts
+@@ -12,6 +12,9 @@ import { aggregateOrderFinancials, resolveCommission, bpsToPercent } from "@/lib
+ import { validateScan, getScannerMode } from "@/lib/scanner/validate";
+ import { signScanSession, channelAllowed } from "@/lib/scanner/session";
+ import { can, isOwnerOrAdmin, resolveEventAccess } from "@/lib/staff/access";
++import { hasEventStarted } from "@/lib/event-status";
++import { staffTicketChangeDecision } from "@/lib/staff/event-edit-policy";
++import { createEventNotification } from "@/actions/notification.actions";
+ interface TicketTypeInput {
+   name: string;
+   price: number;
+@@ -28,6 +31,8 @@ interface ActionResponse<T> {
+   success: boolean;
+   message?: string;
+   data?: T;
++  /** True when a team member's change took a live event off the public site until it is re-approved. */
++  sentForReview?: boolean;
+   error?: string;
+   alreadyUsed?: boolean;
+ }
+@@ -629,6 +634,7 @@ const validateUserPermission = async (eventId: string) => {
+       data: {
+         userId,
+         isAdmin: true,
++        isStaff: false,
+       },
+     };
+   }
+@@ -652,6 +658,22 @@ const validateUserPermission = async (eventId: string) => {
+       data: {
+         userId,
+         isAdmin: false,
++        isStaff: false,
++      },
++    };
++  }
++
++  // Team member: a Manager with MANAGE_EVENTS on this event (DB-checked). Their changes are limited by
++  // staffTicketChangeDecision: prices / ticket types are locked once the event starts, and changing them
++  // before then sends a live event back to review.
++  const access = await resolveEventAccess({ id: userId, role: role as string }, eventId);
++  if (access?.via === "STAFF" && can(access, "MANAGE_EVENTS")) {
++    return {
++      success: true,
++      data: {
++        userId,
++        isAdmin: false,
++        isStaff: true,
+       },
+     };
+   }
+@@ -662,6 +684,17 @@ const validateUserPermission = async (eventId: string) => {
+   };
+ };
+ 
++// Takes a live event off the public site until an admin re-approves it. Returns whether it did.
++async function sendEventBackToReview(eventId: string): Promise<boolean> {
++  const r = await prisma.event.updateMany({
++    where: { id: eventId, publishedStatus: "PUBLISHED" },
++    data: { publishedStatus: "PENDING_REVIEW" },
++  });
++  if (r.count === 0) return false;
++  await createEventNotification(eventId, "EVENT_SUBMITTED");
++  return true;
++}
++
+ export async function getTicketTypesByEvent(
+   eventId: string,
+ ): Promise<ActionResponse<any[]>> {
+@@ -740,6 +773,13 @@ export async function createTicketType(
+       };
+     }
+ 
++    let needsReview = false;
++    if (permissionCheck.data?.isStaff) {
++      const decision = staffTicketChangeDecision(hasEventStarted(event), { kind: "create" });
++      if (!decision.allowed) return { success: false, message: decision.message };
++      needsReview = decision.needsReview;
++    }
++
+     // Create new ticket type
+     const newTicketType = await prisma.ticketType.create({
+       data: {
+@@ -751,6 +791,8 @@ export async function createTicketType(
+       },
+     });
+ 
++    const sentForReview = needsReview ? await sendEventBackToReview(data.eventId) : false;
++
+     revalidatePath(`/admin/events/${data.eventId}`);
+     revalidatePath(`/dashboard/events/${data.eventId}`);
+     revalidatePath(`/events/${data.eventId}`);
+@@ -759,6 +801,7 @@ export async function createTicketType(
+       success: true,
+       message: "Ticket type created successfully",
+       data: newTicketType,
++      sentForReview,
+     };
+   } catch (error) {
+     console.error("Error creating ticket type:", error);
+@@ -798,6 +841,14 @@ export async function updateTicketType(
+       };
+     }
+ 
++    let needsReview = false;
++    if (permissionCheck.data?.isStaff) {
++      const priceChanged = Math.abs(Number(ticketType.price) - Number(data.price)) > 0.001;
++      const decision = staffTicketChangeDecision(hasEventStarted(ticketType.event), { kind: "update", priceChanged });
++      if (!decision.allowed) return { success: false, message: decision.message, data: null };
++      needsReview = decision.needsReview;
++    }
++
+     // Update ticket type
+     const updatedTicketType = await prisma.ticketType.update({
+       where: { id: data.id },
+@@ -813,6 +864,8 @@ export async function updateTicketType(
+       },
+     });
+ 
++    const sentForReview = needsReview ? await sendEventBackToReview(ticketType.eventId) : false;
++
+     revalidatePath(`/admin/events/${ticketType.eventId}`);
+     revalidatePath(`/dashboard/events/${ticketType.eventId}`);
+     revalidatePath(`/events/${ticketType.eventId}`);
+@@ -821,6 +874,7 @@ export async function updateTicketType(
+       success: true,
+       message: "Ticket type updated successfully",
+       data: updatedTicketType,
++      sentForReview,
+     };
+   } catch (error) {
+     console.error("Error updating ticket type:", error);
+@@ -869,11 +923,20 @@ export async function deleteTicketType(
+       };
+     }
+ 
++    let needsReview = false;
++    if (permissionCheck.data?.isStaff) {
++      const decision = staffTicketChangeDecision(hasEventStarted(ticketType.event), { kind: "delete" });
++      if (!decision.allowed) return { success: false, message: decision.message, data: null };
++      needsReview = decision.needsReview;
++    }
++
+     // Delete ticket type
+     await prisma.ticketType.delete({
+       where: { id },
+     });
+ 
++    const sentForReview = needsReview ? await sendEventBackToReview(ticketType.eventId) : false;
++
+     revalidatePath(`/admin/events/${ticketType.eventId}`);
+     revalidatePath(`/dashboard/events/${ticketType.eventId}`);
+     revalidatePath(`/events/${ticketType.eventId}`);
+@@ -881,6 +944,7 @@ export async function deleteTicketType(
+     return {
+       success: true,
+       message: "Ticket type deleted successfully",
++      sentForReview,
+     };
+   } catch (error) {
+     console.error("Error deleting ticket type:", error);
+diff --git a/src/app/(root)/events/[slug]/page.tsx b/src/app/(root)/events/[slug]/page.tsx
+index d5ee1e8..a8782ba 100644
+--- a/src/app/(root)/events/[slug]/page.tsx
++++ b/src/app/(root)/events/[slug]/page.tsx
+@@ -149,6 +149,13 @@ export default async function EventPage({ params }: EventPageProps) {
+ 
+   const isEventPast = new Date(event.endDateTime) < new Date();
+   const isVotingContest = event.eventType === EventType.VOTING_CONTEST;
++  // Organizer opt-in: from the start until the end, tell visitors tickets are sold at the gate
++  // (even if online stock is gone, which is when the notice matters most).
++  const showGateSales =
++    !isVotingContest &&
++    !isEventPast &&
++    !!event.gateSalesEnabled &&
++    new Date(event.startDateTime) <= new Date();
+ 
+   // For voting contests, check if voting period is active
+   const isVotingActive =
+@@ -850,7 +857,9 @@ export default async function EventPage({ params }: EventPageProps) {
+             </Card>
+ 
+             {/* Ticket Booking for Standard Events */}
+-            {!isVotingContest && !isEventPast && availableTickets > 0 && (
++            {!isVotingContest &&
++              !isEventPast &&
++              (availableTickets > 0 || showGateSales) && (
+               <EventTicketBooking
+                 event={event}
+                 ticketTypes={event.ticketTypes || []}
+@@ -892,7 +901,7 @@ export default async function EventPage({ params }: EventPageProps) {
+               </Card>
+             )}
+ 
+-            {!isVotingContest && !isEventPast && availableTickets === 0 && (
++            {!isVotingContest && !isEventPast && availableTickets === 0 && !showGateSales && (
+               <Card>
+                 <CardContent className="p-6 text-center">
+                   <Users className="h-12 w-12 text-muted-foreground mx-auto mb-4" />
+diff --git a/src/app/auth/login/page.tsx b/src/app/auth/login/page.tsx
+index 3415c7e..3d55c4a 100644
+--- a/src/app/auth/login/page.tsx
++++ b/src/app/auth/login/page.tsx
+@@ -8,10 +8,12 @@ import { SignInOauthButton } from '@/components/auth/sign-in-oauth-button';
+ import { useSearchParams } from 'next/navigation';
+ import { HomeIcon, CalendarIcon } from 'lucide-react';
+ import Link from 'next/link';
++import { authUrl, safeRedirectPath } from '@/lib/safe-redirect';
+ 
+ function LoginContent() {
+   const searchParams = useSearchParams();
+-  const redirectTo = searchParams.get('redirectTo') || '/events';
++  const redirectTo = safeRedirectPath(searchParams.get('redirectTo')) ?? '/events';
++  const inviteEmail = searchParams.get('email');
+ 
+   return (
+     <div className="space-y-8 w-full">
+@@ -40,8 +42,8 @@ function LoginContent() {
+ 
+       <div className="space-y-6">
+         <div className="flex flex-col gap-4">
+-          <SignInOauthButton provider="google" />
+-          <SignInOauthButton provider="facebook" />
++          <SignInOauthButton provider="google" redirectTo={redirectTo} />
++          <SignInOauthButton provider="facebook" redirectTo={redirectTo} />
+         </div>
+ 
+         <div className="relative">
+@@ -56,17 +58,19 @@ function LoginContent() {
+         </div>
+ 
+         <LoginForm />
+-        <MagicLinkLoginForm />
++        <MagicLinkLoginForm
++          redirectTo={redirectTo !== '/events' ? redirectTo : undefined}
++          defaultEmail={inviteEmail ?? ''}
++        />
+ 
+         <div className="text-center space-y-2">
+           <p className="text-gray-400 text-sm">
+             Don&apos;t have an account?{' '}
+             <Link
+-              href={`/auth/register${
+-                redirectTo !== '/events'
+-                  ? `?redirectTo=${encodeURIComponent(redirectTo)}`
+-                  : ''
+-              }`}
++              href={authUrl('/auth/register', {
++                redirectTo: redirectTo !== '/events' ? redirectTo : null,
++                email: inviteEmail,
++              })}
+               className="text-purple-400 hover:text-purple-300 transition-colors"
+             >
+               Register now
+diff --git a/src/app/auth/register/page.tsx b/src/app/auth/register/page.tsx
+index 2810533..d29f6de 100644
+--- a/src/app/auth/register/page.tsx
++++ b/src/app/auth/register/page.tsx
+@@ -1,8 +1,16 @@
+ import { RegisterForm } from '@/components/auth/register-form';
+ import { SignInOauthButton } from '@/components/auth/sign-in-oauth-button';
+ import Link from 'next/link';
++import { authUrl, safeRedirectPath } from '@/lib/safe-redirect';
+ 
+-export default function RegisterPage() {
++interface PageProps {
++  searchParams: Promise<{ redirectTo?: string; email?: string }>;
++}
++
++export default async function RegisterPage({ searchParams }: PageProps) {
++  const sp = await searchParams;
++  const redirectTo = safeRedirectPath(sp.redirectTo);
++  const email = sp.email ?? '';
+   return (
+     <div className="space-y-8 w-full">
+       <div className="text-center space-y-2">
+@@ -12,8 +20,8 @@ export default function RegisterPage() {
+ 
+       <div className="space-y-6">
+         <div className="flex flex-col gap-4">
+-          <SignInOauthButton provider="google" signUp />
+-          <SignInOauthButton provider="facebook" signUp />
++          <SignInOauthButton provider="google" signUp redirectTo={redirectTo ?? undefined} />
++          <SignInOauthButton provider="facebook" signUp redirectTo={redirectTo ?? undefined} />
+         </div>
+ 
+         <div className="relative">
+@@ -27,13 +35,13 @@ export default function RegisterPage() {
+           </div>
+         </div>
+ 
+-        <RegisterForm />
++        <RegisterForm redirectTo={redirectTo} defaultEmail={email} />
+ 
+         <div className="text-center">
+           <p className="text-gray-400 text-sm">
+             Already have an account?{' '}
+             <Link
+-              href="/auth/login"
++              href={authUrl('/auth/login', { redirectTo, email })}
+               className="text-purple-400 hover:text-purple-300"
+             >
+               Sign in
+diff --git a/src/app/auth/register/success/page.tsx b/src/app/auth/register/success/page.tsx
+index 67ed438..74c31f2 100644
+--- a/src/app/auth/register/success/page.tsx
++++ b/src/app/auth/register/success/page.tsx
+@@ -2,20 +2,23 @@ import Link from 'next/link';
+ import { Button } from '@/components/ui/button';
+ import { CheckCircle, ArrowLeftIcon, MailIcon } from 'lucide-react';
+ import { ResendVerificationButton } from '@/components/auth/resend-verification-button';
++import { authUrl, safeRedirectPath } from '@/lib/safe-redirect';
+ 
+ interface PageProps {
+-  searchParams: Promise<{ email?: string }>;
++  searchParams: Promise<{ email?: string; redirectTo?: string }>;
+ }
+ 
+ export default async function RegisterSuccessPage({ searchParams }: PageProps) {
+-  const { email } = await searchParams;
++  const { email, redirectTo: rawRedirect } = await searchParams;
++  const redirectTo = safeRedirectPath(rawRedirect);
++  const loginHref = authUrl('/auth/login', { redirectTo, email: email && email.includes('@') ? email : null });
+   const hasEmail = Boolean(email && email.includes('@'));
+ 
+   return (
+     <div className="space-y-8 w-full">
+       <div className="flex items-center mb-6">
+         <Link
+-          href="/auth/login"
++          href={loginHref}
+           className="text-gray-400 hover:text-white flex items-center gap-2 text-sm"
+         >
+           <ArrowLeftIcon className="h-4 w-4" />
+@@ -60,13 +63,13 @@ export default async function RegisterSuccessPage({ searchParams }: PageProps) {
+         </div>
+ 
+         <div className="flex flex-col items-center gap-3">
+-          {hasEmail && <ResendVerificationButton email={email as string} />}
++          {hasEmail && <ResendVerificationButton email={email as string} redirectTo={redirectTo} />}
+           <Button
+             asChild
+             variant="ghost"
+             className="text-purple-400 hover:text-purple-300 hover:bg-transparent"
+           >
+-            <Link href="/auth/login">Already verified? Go to login</Link>
++            <Link href={loginHref}>Already verified? Go to login</Link>
+           </Button>
+         </div>
+ 
+diff --git a/src/app/auth/verify/page.tsx b/src/app/auth/verify/page.tsx
+index ea6600e..2915364 100644
+--- a/src/app/auth/verify/page.tsx
++++ b/src/app/auth/verify/page.tsx
+@@ -5,7 +5,7 @@ import { redirect } from 'next/navigation';
+ import { getServerSideAuth } from '@/lib/auth-server';
+ 
+ interface PageProps {
+-  searchParams: Promise<{ error: string }>;
++  searchParams: Promise<{ error: string; redirectTo?: string }>;
+ }
+ 
+ export default async function VerifyEmailPage({ searchParams }: PageProps) {
+@@ -87,7 +87,7 @@ export default async function VerifyEmailPage({ searchParams }: PageProps) {
+       </div>
+ 
+       <div className="mt-6">
+-        <SendVerificationEmailForm />
++        <SendVerificationEmailForm redirectTo={params?.redirectTo} />
+       </div>
+     </div>
+   );
+diff --git a/src/app/dashboard/events/[id]/edit/page.tsx b/src/app/dashboard/events/[id]/edit/page.tsx
+index 1322ff2..438ebaa 100644
+--- a/src/app/dashboard/events/[id]/edit/page.tsx
++++ b/src/app/dashboard/events/[id]/edit/page.tsx
+@@ -3,7 +3,8 @@ import { DashboardLayout } from '@/components/layout/dashboard-layout';
+ import { EditEventForm } from '@/components/events/edit-event-form';
+ import { getEventById } from '@/actions/event.actions';
+ import { getServerSideAuth } from '@/lib/auth-server';
+-import { redirect } from 'next/navigation';
++import { can, resolveEventAccess } from '@/lib/staff/access';
++import { hasEventStarted } from '@/lib/event-status';
+ 
+ interface OrganizerEditEventPageProps {
+   params: Promise<{
+@@ -14,9 +15,9 @@ interface OrganizerEditEventPageProps {
+ export default async function OrganizerEditEventPage({
+   params,
+ }: OrganizerEditEventPageProps) {
++  // Any signed-in user may reach this page; WHO may edit THIS event is decided below, from the database.
+   const session = await getServerSideAuth({
+     roles: ['USER', 'ADMIN'],
+-    subRoles: ['ORGANIZER', 'STAFF', 'SUPER_ADMIN'],
+   });
+ 
+   if (!session) {
+@@ -33,22 +34,49 @@ export default async function OrganizerEditEventPage({
+ 
+   const event = response.data;
+ 
+-  // Check if the user owns this event (unless they're an admin)
++  // Platform admins, and organizers who own the event (unchanged rules).
+   const isAdmin =
+     session.user.role === 'ADMIN' &&
+     ['STAFF', 'SUPER_ADMIN'].includes(session.user.subRole);
++  const isOwner =
++    ['ORGANIZER', 'STAFF', 'SUPER_ADMIN'].includes(session.user.subRole) &&
++    event.userId === session.user.id;
+ 
+-  if (!isAdmin && event.userId !== session.user.id) {
++  // Invited team members: an ACTIVE membership of this event's organizer that covers this event and
++  // grants MANAGE_EVENTS. (updateEvent re-checks the same thing when they save.)
++  let isTeamEditor = false;
++  if (!isAdmin && !isOwner) {
++    const access = await resolveEventAccess(
++      { id: session.user.id, role: session.user.role },
++      id
++    );
++    isTeamEditor = access?.via === 'STAFF' && can(access, 'MANAGE_EVENTS');
++  }
++
++  if (!isAdmin && !isOwner && !isTeamEditor) {
+     notFound();
+   }
+ 
++  // The event payload carries order/buyer/rating data. Team members edit details only — never
++  // send them sales, buyer or customer records.
++  const initialData = isTeamEditor
++    ? {
++        ...event,
++        orders: [],
++        ratings: [],
++        waitingList: [],
++        ticketTypes: (event.ticketTypes ?? []).map((t: any) => ({ ...t, tickets: [] })),
++      }
++    : event;
++
+   return (
+     <DashboardLayout session={session}>
+       <EditEventForm
+-        initialData={event}
++        initialData={initialData}
+         isEditing={true}
+         userRole={session.user.role}
+         userSubRole={session.user.subRole}
++        staffLocked={isTeamEditor && hasEventStarted(event)}
+       />
+     </DashboardLayout>
+   );
+diff --git a/src/app/dashboard/events/[id]/scanner-settings/page.tsx b/src/app/dashboard/events/[id]/scanner-settings/page.tsx
+index eb2a90a..0f9d8b1 100644
+--- a/src/app/dashboard/events/[id]/scanner-settings/page.tsx
++++ b/src/app/dashboard/events/[id]/scanner-settings/page.tsx
+@@ -3,6 +3,7 @@ import { DashboardLayout } from '@/components/layout/dashboard-layout';
+ import { getServerSideAuth } from '@/lib/auth-server';
+ import { getScannerSettings } from '@/actions/scanner-settings.actions';
+ import { ScannerModeForm } from '@/components/dashboard/scanner/scanner-mode-form';
++import { GateSalesForm } from '@/components/dashboard/scanner/gate-sales-form';
+ 
+ export const dynamic = 'force-dynamic';
+ 
+@@ -15,8 +16,9 @@ export default async function ScannerSettingsPage({ params }: { params: Promise<
+   return (
+     <DashboardLayout session={session}>
+       <div className="space-y-4">
+-        <div><h1 className="text-2xl font-bold">Scanner settings</h1><p className="text-muted-foreground">{r.data.eventTitle}</p></div>
++        <div><h1 className="text-2xl font-bold">Scanner &amp; gate settings</h1><p className="text-muted-foreground">{r.data.eventTitle}</p></div>
+         <ScannerModeForm eventId={id} initialMode={r.data.mode} canEdit={r.data.canEdit} />
++        {r.data.eventType === 'STANDARD' && <GateSalesForm eventId={id} initialEnabled={r.data.gateSalesEnabled} canEdit={r.data.canEdit} />}
+       </div>
+     </DashboardLayout>
+   );
+diff --git a/src/app/dashboard/events/page.tsx b/src/app/dashboard/events/page.tsx
+index ed0025a..ca1b1ef 100644
+--- a/src/app/dashboard/events/page.tsx
++++ b/src/app/dashboard/events/page.tsx
+@@ -1,14 +1,15 @@
+ // src/app/dashboard/events/page.tsx
+ import { DashboardLayout } from '@/components/layout/dashboard-layout';
+ import { OrganizerEventsTable } from '@/components/organizer/organizer-events-table';
++import { StaffEventsList } from '@/components/dashboard/staff/staff-events-list';
+ import { getUserEvents } from '@/actions/event.actions';
+ import { getServerSideAuth } from '@/lib/auth-server';
++import { listStaffEvents } from '@/lib/staff/access';
+ import { redirect } from 'next/navigation';
+ 
+ export default async function OrganizerEvents() {
+   const session = await getServerSideAuth({
+     roles: ['USER', 'ADMIN'], // Allow users and admins
+-    subRoles: ['ORGANIZER', 'STAFF', 'SUPER_ADMIN'], // But only organizers and admin roles
+   });
+ 
+   if (!session) {
+@@ -16,27 +17,53 @@ export default async function OrganizerEvents() {
+     redirect('/unauthorized'); // Redirect to unauthorized page if no session
+   }
+ 
+-  // Fetch user's events
+-  const response = await getUserEvents();
+-  const events = response.success ? response.data : [];
++  // Own events: organizers and admin roles. Membership of someone's team never changes the user's
++  // own role, so a team member is "ordinary" here and sees ONLY the events they were given.
++  const ownsEvents = ['ORGANIZER', 'STAFF', 'SUPER_ADMIN'].includes(session.user.subRole);
++  const staffRows = await listStaffEvents(session.user.id);
++
++  if (!ownsEvents && staffRows.length === 0) {
++    redirect('/unauthorized');
++  }
++
++  const response = ownsEvents ? await getUserEvents() : null;
++  const events = response?.success ? response.data : [];
+ 
+   return (
+     <DashboardLayout session={session}>
+-      <div className="space-y-6">
+-        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+-          <div>
+-            <h1 className="text-2xl font-bold">My Events</h1>
+-            <p className="text-muted-foreground">
+-              Manage your events, track ticket sales, and view analytics.
+-            </p>
+-          </div>
+-        </div>
+-
+-        <OrganizerEventsTable
+-          initialData={events ?? []}
+-          userRole={session.user.role}
+-          userSubRole={session.user.subRole}
+-        />
++      <div className="space-y-10">
++        {ownsEvents && (
++          <section className="space-y-6">
++            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
++              <div>
++                <h1 className="text-2xl font-bold">My Events</h1>
++                <p className="text-muted-foreground">
++                  Manage your events, track ticket sales, and view analytics.
++                </p>
++              </div>
++            </div>
++
++            <OrganizerEventsTable
++              initialData={events ?? []}
++              userRole={session.user.role}
++              userSubRole={session.user.subRole}
++            />
++          </section>
++        )}
++
++        {staffRows.length > 0 && (
++          <section className="space-y-4">
++            <div>
++              <h2 className={ownsEvents ? 'text-xl font-semibold' : 'text-2xl font-bold'}>
++                Events you help run
++              </h2>
++              <p className="text-muted-foreground">
++                Events organizers have given you access to, with the tools your role allows.
++              </p>
++            </div>
++            <StaffEventsList rows={staffRows} />
++          </section>
++        )}
+       </div>
+     </DashboardLayout>
+   );
+diff --git a/src/app/dashboard/page.tsx b/src/app/dashboard/page.tsx
+index c3cd4f4..b3a06d0 100644
+--- a/src/app/dashboard/page.tsx
++++ b/src/app/dashboard/page.tsx
+@@ -6,6 +6,8 @@ import { getOrganizerStats } from "@/actions/ticket.actions";
+ import { Badge } from "@/components/ui/badge";
+ import { getMyEffectiveCommissionPercent } from "@/actions/commission.actions";
+ import { redirect } from "next/navigation";
++import { getStaffSummary } from "@/lib/staff/access";
++import { StaffTeamsCard } from "@/components/dashboard/staff/staff-teams-card";
+ 
+ async function getInitialData() {
+   try {
+@@ -79,9 +81,13 @@ export default async function Dashboard() {
+     );
+   }
+ 
+-  // Default: render user tickets page for ordinary users
++  // Default: render user tickets page for ordinary users. If they've been invited onto an
++  // organizer's team, say so up front (membership never changes their own account type).
++  const staffSummary = await getStaffSummary(session.user.id);
++
+   return (
+     <DashboardLayout session={session}>
++      <StaffTeamsCard summary={staffSummary} />
+       <UserTicketsPage />
+     </DashboardLayout>
+   );
+diff --git a/src/app/staff/accept/accept-card.tsx b/src/app/staff/accept/accept-card.tsx
+index a11aa45..c300491 100644
+--- a/src/app/staff/accept/accept-card.tsx
++++ b/src/app/staff/accept/accept-card.tsx
+@@ -1,41 +1,66 @@
+ 'use client';
+ 
+-import { useState, useTransition } from 'react';
++import { useEffect, useRef, useState } from 'react';
+ import Link from 'next/link';
++import { useRouter } from 'next/navigation';
+ import { toast } from 'sonner';
+-import { CheckCircle, Loader2 } from 'lucide-react';
++import { CheckCircle, Loader2, UserX } from 'lucide-react';
+ import { Button } from '@/components/ui/button';
+ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+ import { Alert, AlertDescription } from '@/components/ui/alert';
+ import { acceptStaffInviteAction } from '@/actions/staff.actions';
++import { signOut } from '@/lib/auth-client';
+ 
++/** Where a new team member should land: scanners go to the scanner, managers to the events they run. */
++const landingFor = (role: 'MANAGER' | 'SCANNER') => (role === 'SCANNER' ? '/dashboard/scanner' : '/dashboard/events');
++
++/**
++ * Signed in as the invited address → join the team straight away. Reaching this screen already
++ * took a click on the emailed link and a sign-in, so a third "Accept" click is just friction.
++ * (The token is single-use and bound to this email server-side, so auto-accepting is safe.)
++ */
+ export function AcceptInviteCard({ token, email }: { token: string; email: string }) {
+-  const [pending, start] = useTransition();
++  const router = useRouter();
++  const started = useRef(false); // React strict mode runs effects twice in dev; the token is single-use
++  const [busy, setBusy] = useState(true);
+   const [error, setError] = useState<string | null>(null);
+-  const [joined, setJoined] = useState<string | null>(null);
+-
+-  const accept = () =>
+-    start(async () => {
+-      setError(null);
+-      const res = await acceptStaffInviteAction(token);
+-      if (res.success) {
+-        setJoined(res.data.organizerName);
+-        toast.success(res.message ?? 'Joined');
+-      } else {
+-        setError(res.message);
+-      }
+-    });
++  const [joined, setJoined] = useState<{ organizerName: string; role: 'MANAGER' | 'SCANNER' } | null>(null);
++
++  const accept = async () => {
++    setBusy(true);
++    setError(null);
++    const res = await acceptStaffInviteAction(token);
++    if (res.success) {
++      setJoined(res.data);
++      toast.success(res.message ?? 'Joined');
++      setTimeout(() => router.replace(landingFor(res.data.role)), 1500);
++    } else {
++      setError(res.message);
++    }
++    setBusy(false);
++  };
++
++  useEffect(() => {
++    if (started.current) return;
++    started.current = true;
++    void accept();
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, []);
+ 
+   if (joined) {
+     return (
+       <Card className="w-full">
+         <CardHeader className="items-center text-center">
+           <CheckCircle className="h-10 w-10 text-green-600" />
+-          <CardTitle>You're on the team</CardTitle>
+-          <CardDescription>You can now work on {joined}'s events with the access they gave you.</CardDescription>
++          <CardTitle>You&apos;re on the team</CardTitle>
++          <CardDescription>
++            You can now work on {joined.organizerName}&apos;s events with the access they gave you. Taking you there…
++          </CardDescription>
+         </CardHeader>
+         <CardContent className="flex justify-center">
+-          <Button asChild><Link href="/dashboard">Go to dashboard</Link></Button>
++          <Button asChild>
++            <Link href={landingFor(joined.role)}>{joined.role === 'SCANNER' ? 'Open scanner' : 'View events'}</Link>
++          </Button>
+         </CardContent>
+       </Card>
+     );
+@@ -44,8 +69,10 @@ export function AcceptInviteCard({ token, email }: { token: string; email: strin
+   return (
+     <Card className="w-full">
+       <CardHeader>
+-        <CardTitle>Team invitation</CardTitle>
+-        <CardDescription>Signed in as <strong>{email}</strong>. Accepting gives you access to the events the organizer chose. It does not change your own account type.</CardDescription>
++        <CardTitle>{error ? 'We couldn\u2019t add you to the team' : 'Joining the team…'}</CardTitle>
++        <CardDescription>
++          Signed in as <strong>{email}</strong>. Accepting gives you access to the events the organizer chose. It does not change your own account type.
++        </CardDescription>
+       </CardHeader>
+       <CardContent className="space-y-4">
+         {error && (
+@@ -53,9 +80,61 @@ export function AcceptInviteCard({ token, email }: { token: string; email: strin
+             <AlertDescription>{error}</AlertDescription>
+           </Alert>
+         )}
+-        <Button onClick={accept} disabled={pending} className="w-full">
+-          {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+-          Accept invitation
++        {busy && !error && (
++          <div className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
++            <Loader2 className="h-4 w-4 animate-spin" /> Accepting your invitation
++          </div>
++        )}
++        {error && (
++          <div className="flex flex-col gap-2 sm:flex-row">
++            <Button onClick={accept} disabled={busy} className="flex-1">
++              {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Try again
++            </Button>
++            <Button asChild variant="outline" className="flex-1">
++              <Link href="/dashboard">Go to dashboard</Link>
++            </Button>
++          </div>
++        )}
++      </CardContent>
++    </Card>
++  );
++}
++
++/** Signed in, but as someone other than the invited address. Say so plainly and offer the way out. */
++export function WrongAccountCard({ invitedEmail, currentEmail, token }: { invitedEmail: string; currentEmail: string; token: string }) {
++  const [pending, setPending] = useState(false);
++
++  const switchAccount = async () => {
++    setPending(true);
++    await signOut({
++      fetchOptions: {
++        // Back to this same invitation link: with no session it now shows the sign-in / create-account landing.
++        onSuccess: () => {
++          window.location.assign(`/staff/accept?token=${encodeURIComponent(token)}`);
++        },
++        onError: (ctx) => {
++          toast.error(ctx.error.message);
++          setPending(false);
++        },
++      },
++    });
++  };
++
++  return (
++    <Card className="w-full">
++      <CardHeader>
++        <UserX className="h-8 w-8 text-amber-600" />
++        <CardTitle>This invitation is for a different account</CardTitle>
++        <CardDescription>
++          It was sent to <strong>{invitedEmail}</strong>, but you&apos;re signed in as <strong>{currentEmail}</strong>.
++        </CardDescription>
++      </CardHeader>
++      <CardContent className="flex flex-col gap-2 sm:flex-row">
++        <Button onClick={switchAccount} disabled={pending} className="flex-1">
++          {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Sign out and continue as {invitedEmail}
++        </Button>
++        <Button asChild variant="outline" className="flex-1">
++          <Link href="/dashboard">Stay signed in</Link>
+         </Button>
+       </CardContent>
+     </Card>
+diff --git a/src/app/staff/accept/invite-landing.tsx b/src/app/staff/accept/invite-landing.tsx
+new file mode 100644
+index 0000000..653197a
+--- /dev/null
++++ b/src/app/staff/accept/invite-landing.tsx
+@@ -0,0 +1,129 @@
++'use client';
++
++import { useState } from 'react';
++import Link from 'next/link';
++import { toast } from 'sonner';
++import { Eye, EyeOff, Loader2, MailCheck, ShieldCheck } from 'lucide-react';
++import { Button } from '@/components/ui/button';
++import { Input } from '@/components/ui/input';
++import { Label } from '@/components/ui/label';
++import { Alert, AlertDescription } from '@/components/ui/alert';
++import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
++import { signUpWithInviteAction } from '@/actions/staff.actions';
++import { authUrl } from '@/lib/safe-redirect';
++
++interface Props {
++  token: string;
++  /** The invitation's own URL, e.g. /staff/accept?token=… — where every auth path must lead back to. */
++  self: string;
++  email: string;
++  organizerName: string;
++  roleLabel: string;
++  scope: string;
++  accountExists: boolean;
++}
++
++/**
++ * What an invitee sees BEFORE signing in. Instead of dropping them on a generic login page, show
++ * who invited them and to what, then give them exactly one obvious next step:
++ *  - no account yet → pick a password right here (email is locked to the invited address, and is
++ *    already proven by the invitation email, so there's no verification round-trip);
++ *  - account exists → sign in, with the email pre-filled and a return to this invitation.
++ */
++export function InviteLanding({ token, self, email, organizerName, roleLabel, scope, accountExists }: Props) {
++  const [name, setName] = useState('');
++  const [password, setPassword] = useState('');
++  const [show, setShow] = useState(false);
++  const [pending, setPending] = useState(false);
++  const [error, setError] = useState<string | null>(null);
++
++  const signInHref = authUrl('/auth/login', { redirectTo: self, email });
++
++  async function createAccount(e: React.FormEvent) {
++    e.preventDefault();
++    setPending(true);
++    setError(null);
++    const res = await signUpWithInviteAction({ token, name, password });
++    if (res.success) {
++      toast.success('Account created');
++      // Full navigation so the new session cookie is picked up; the accept page then joins the team.
++      window.location.assign(self);
++      return;
++    }
++    setError(res.message);
++    setPending(false);
++  }
++
++  return (
++    <Card className="w-full">
++      <CardHeader>
++        <MailCheck className="h-8 w-8 text-primary" />
++        <CardTitle>{organizerName} invited you to their team</CardTitle>
++        <CardDescription>
++          You&apos;ve been invited as <strong>{roleLabel}</strong> — {scope}. Accepting does not change your own account type.
++        </CardDescription>
++      </CardHeader>
++      <CardContent className="space-y-5">
++        {accountExists ? (
++          <>
++            <p className="text-sm text-muted-foreground">
++              There&apos;s already an account for <strong>{email}</strong>. Sign in to accept the invitation.
++            </p>
++            <Button asChild className="w-full">
++              <Link href={signInHref}>Sign in to accept</Link>
++            </Button>
++          </>
++        ) : (
++          <>
++            <form onSubmit={createAccount} className="space-y-4">
++              <div className="space-y-2">
++                <Label htmlFor="invite-email">Email</Label>
++                <Input id="invite-email" value={email} readOnly disabled />
++                <p className="flex items-center gap-1 text-xs text-muted-foreground">
++                  <ShieldCheck className="h-3.5 w-3.5" /> Confirmed by this invitation — no verification email needed.
++                </p>
++              </div>
++              <div className="space-y-2">
++                <Label htmlFor="invite-name">Full name</Label>
++                <Input id="invite-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Chioma Ade" autoComplete="name" required minLength={2} disabled={pending} />
++              </div>
++              <div className="space-y-2">
++                <Label htmlFor="invite-password">Choose a password</Label>
++                <div className="relative">
++                  <Input
++                    id="invite-password"
++                    type={show ? 'text' : 'password'}
++                    value={password}
++                    onChange={(e) => setPassword(e.target.value)}
++                    autoComplete="new-password"
++                    minLength={6}
++                    required
++                    disabled={pending}
++                    className="pr-10"
++                  />
++                  <button type="button" onClick={() => setShow((v) => !v)} className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-label={show ? 'Hide password' : 'Show password'}>
++                    {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
++                  </button>
++                </div>
++              </div>
++              {error && (
++                <Alert variant="destructive">
++                  <AlertDescription>{error}</AlertDescription>
++                </Alert>
++              )}
++              <Button type="submit" className="w-full" disabled={pending}>
++                {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Create account &amp; join team
++              </Button>
++            </form>
++            <p className="text-center text-sm text-muted-foreground">
++              Already have an account?{' '}
++              <Link href={signInHref} className="font-medium text-primary underline-offset-4 hover:underline">
++                Sign in instead
++              </Link>
++            </p>
++          </>
++        )}
++      </CardContent>
++    </Card>
++  );
++}
+diff --git a/src/app/staff/accept/page.tsx b/src/app/staff/accept/page.tsx
+index 9435af6..ad92303 100644
+--- a/src/app/staff/accept/page.tsx
++++ b/src/app/staff/accept/page.tsx
+@@ -1,20 +1,74 @@
++import Link from 'next/link';
+ import { headers } from 'next/headers';
+ import { redirect } from 'next/navigation';
++import { AlertCircle } from 'lucide-react';
+ import { auth } from '@/lib/auth';
+-import { AcceptInviteCard } from './accept-card';
++import { previewInvite } from '@/lib/staff/service';
++import { ROLE_LABELS } from '@/lib/staff/permissions';
++import { authUrl } from '@/lib/safe-redirect';
++import { Button } from '@/components/ui/button';
++import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
++import { AcceptInviteCard, WrongAccountCard } from './accept-card';
++import { InviteLanding } from './invite-landing';
+ 
+-export const metadata = { title: 'Accept team invitation', robots: { index: false, follow: false } };
++export const metadata = { title: 'Team invitation', robots: { index: false, follow: false } };
++export const dynamic = 'force-dynamic';
++
++function Problem({ title, children, signedIn }: { title: string; children: React.ReactNode; signedIn: boolean }) {
++  return (
++    <Card className="w-full">
++      <CardHeader>
++        <AlertCircle className="h-8 w-8 text-amber-600" />
++        <CardTitle>{title}</CardTitle>
++        <CardDescription>{children}</CardDescription>
++      </CardHeader>
++      <CardContent>
++        <Button asChild className="w-full">
++          {signedIn ? <Link href="/dashboard">Go to dashboard</Link> : <Link href={authUrl('/auth/login')}>Sign in</Link>}
++        </Button>
++      </CardContent>
++    </Card>
++  );
++}
+ 
+ export default async function AcceptStaffInvitePage({ searchParams }: { searchParams: Promise<{ token?: string }> }) {
+   const { token } = await searchParams;
+   if (!token) redirect('/');
+-  const session = await auth.api.getSession({ headers: await headers() });
+-  if (!session) {
+-    redirect(`/auth/login?redirectTo=${encodeURIComponent(`/staff/accept?token=${token}`)}`);
++
++  const [session, preview] = await Promise.all([auth.api.getSession({ headers: await headers() }), previewInvite(token)]);
++  const signedIn = !!session;
++  const self = `/staff/accept?token=${encodeURIComponent(token)}`;
++
++  let body: React.ReactNode;
++  if (preview.state === 'INVALID') {
++    body = (
++      <Problem title="This invitation link can't be used" signedIn={signedIn}>
++        It may already have been accepted, been replaced by a newer invitation, or been withdrawn. If you&apos;ve already joined, open your dashboard. Otherwise ask the organizer to send a new invitation.
++      </Problem>
++    );
++  } else if (preview.state === 'EXPIRED') {
++    body = (
++      <Problem title="This invitation has expired" signedIn={signedIn}>
++        Ask {preview.organizerName} to resend it — a fresh link will be emailed to you.
++      </Problem>
++    );
++  } else if (!session) {
++    body = (
++      <InviteLanding
++        token={token}
++        self={self}
++        email={preview.email}
++        organizerName={preview.organizerName}
++        roleLabel={ROLE_LABELS[preview.role]}
++        scope={preview.allEvents ? 'all of their events' : `${preview.eventCount} selected event${preview.eventCount === 1 ? '' : 's'}`}
++        accountExists={preview.accountExists}
++      />
++    );
++  } else if (session.user.email.trim().toLowerCase() !== preview.email) {
++    body = <WrongAccountCard invitedEmail={preview.email} currentEmail={session.user.email} token={token} />;
++  } else {
++    body = <AcceptInviteCard token={token} email={session.user.email} />;
+   }
+-  return (
+-    <main className="mx-auto flex min-h-[70vh] max-w-md items-center px-4">
+-      <AcceptInviteCard token={token} email={session.user.email} />
+-    </main>
+-  );
++
++  return <main className="mx-auto flex min-h-[70vh] max-w-md items-center px-4 py-8">{body}</main>;
+ }
+diff --git a/src/components/auth/login-form.tsx b/src/components/auth/login-form.tsx
+index 39e8634..e7114bc 100644
+--- a/src/components/auth/login-form.tsx
++++ b/src/components/auth/login-form.tsx
+@@ -18,6 +18,7 @@ import {
+   ArrowLeftIcon,
+ } from 'lucide-react';
+ import Link from 'next/link';
++import { safeRedirectPath } from '@/lib/safe-redirect';
+ 
+ export const LoginForm = () => {
+   const [isPending, setIsPending] = useState(false);
+@@ -28,7 +29,10 @@ export const LoginForm = () => {
+   const searchParams = useSearchParams();
+   const { data: session } = useSession();
+ 
+-  const redirectTo = searchParams.get('redirectTo') || '/events';
++  // Validated: only same-origin paths (no open redirect, no bounce back into an auth screen).
++  const redirectTo = safeRedirectPath(searchParams.get('redirectTo')) ?? '/events';
++  // Pre-filled when arriving from an invitation (the address the invite was sent to).
++  const prefillEmail = searchParams.get('email') ?? '';
+ 
+   useEffect(() => {
+     setMounted(true);
+@@ -47,6 +51,7 @@ export const LoginForm = () => {
+     setIsPending(true);
+ 
+     const formData = new FormData(evt.currentTarget);
++    formData.set('redirectTo', redirectTo);
+     const { error } = await signInEmailAction(formData);
+ 
+     if (error) {
+@@ -104,6 +109,7 @@ export const LoginForm = () => {
+               id="email"
+               name="email"
+               placeholder="you@example.com"
++              defaultValue={prefillEmail}
+               className="pl-10 bg-gray-800 border-gray-700 text-white placeholder:text-gray-500 focus:ring-purple-500 focus:border-purple-500"
+               required
+               disabled={isPending}
+diff --git a/src/components/auth/magic-link-login-form.tsx b/src/components/auth/magic-link-login-form.tsx
+index 965c497..4aad036 100644
+--- a/src/components/auth/magic-link-login-form.tsx
++++ b/src/components/auth/magic-link-login-form.tsx
+@@ -7,8 +7,15 @@ import { Label } from '@/components/ui/label';
+ import { MailIcon, SparklesIcon } from 'lucide-react';
+ import { signIn } from '@/lib/auth-client';
+ import { toast } from 'sonner';
++import { safeRedirectPath } from '@/lib/safe-redirect';
+ 
+-export const MagicLinkLoginForm = () => {
++export const MagicLinkLoginForm = ({
++  redirectTo,
++  defaultEmail = '',
++}: {
++  redirectTo?: string;
++  defaultEmail?: string;
++}) => {
+   const [isPending, setIsPending] = useState(false);
+   const [isOpen, setIsOpen] = useState(false);
+   const emailRef = useRef<HTMLInputElement>(null);
+@@ -24,7 +31,7 @@ export const MagicLinkLoginForm = () => {
+     await signIn.magicLink({
+       email,
+       name: email.split('@')[0],
+-      callbackURL: '/auth-redirect',
++      callbackURL: safeRedirectPath(redirectTo) ?? '/auth-redirect',
+       fetchOptions: {
+         onRequest: () => {
+           setIsPending(true);
+@@ -68,6 +75,7 @@ export const MagicLinkLoginForm = () => {
+                   ref={emailRef}
+                   type="email"
+                   id="magic-email"
++                  defaultValue={defaultEmail}
+                   placeholder="you@example.com"
+                   className="pl-10 bg-gray-800 border-gray-700 text-white placeholder:text-gray-500 focus:ring-purple-500 focus:border-purple-500"
+                 />
+diff --git a/src/components/auth/register-form.tsx b/src/components/auth/register-form.tsx
+index 7473ac7..b7caeff 100644
+--- a/src/components/auth/register-form.tsx
++++ b/src/components/auth/register-form.tsx
+@@ -16,7 +16,13 @@ import {
+   UserIcon,
+ } from 'lucide-react';
+ 
+-export const RegisterForm = () => {
++export const RegisterForm = ({
++  redirectTo,
++  defaultEmail = '',
++}: {
++  redirectTo?: string | null;
++  defaultEmail?: string;
++}) => {
+   const [isPending, setIsPending] = useState(false);
+   const [showPassword, setShowPassword] = useState(false);
+   const router = useRouter();
+@@ -27,6 +33,8 @@ export const RegisterForm = () => {
+     setIsPending(true);
+ 
+     const formData = new FormData(evt.currentTarget);
++    // Where the verification link should bring them back to (validated again server-side).
++    if (redirectTo) formData.set('redirectTo', redirectTo);
+ 
+     const { error, email } = await signUpEmailAction(formData);
+ 
+@@ -36,7 +44,9 @@ export const RegisterForm = () => {
+     } else {
+       toast.success('Account created. Check your email to verify it.');
+       router.push(
+-        `/auth/register/success?email=${encodeURIComponent(email ?? '')}`
++        `/auth/register/success?email=${encodeURIComponent(email ?? '')}${
++          redirectTo ? `&redirectTo=${encodeURIComponent(redirectTo)}` : ''
++        }`
+       );
+     }
+   }
+@@ -69,6 +79,7 @@ export const RegisterForm = () => {
+             type="email"
+             id="email"
+             name="email"
++            defaultValue={defaultEmail}
+             className="pl-10 bg-gray-800 border-gray-700 text-white placeholder:text-gray-500 focus:ring-purple-500 focus:border-purple-500"
+             required
+           />
+diff --git a/src/components/auth/resend-verification-button.tsx b/src/components/auth/resend-verification-button.tsx
+index 64a92d7..6977040 100644
+--- a/src/components/auth/resend-verification-button.tsx
++++ b/src/components/auth/resend-verification-button.tsx
+@@ -5,10 +5,11 @@ import { toast } from 'sonner';
+ import { RefreshCwIcon } from 'lucide-react';
+ import { Button } from '@/components/ui/button';
+ import { sendVerificationEmail } from '@/lib/auth-client';
++import { safeRedirectPath } from '@/lib/safe-redirect';
+ 
+ const COOLDOWN_SECONDS = 60;
+ 
+-export const ResendVerificationButton = ({ email }: { email: string }) => {
++export const ResendVerificationButton = ({ email, redirectTo }: { email: string; redirectTo?: string | null }) => {
+   const [isPending, setIsPending] = useState(false);
+   const [secondsLeft, setSecondsLeft] = useState(COOLDOWN_SECONDS);
+ 
+@@ -22,7 +23,7 @@ export const ResendVerificationButton = ({ email }: { email: string }) => {
+   async function handleResend() {
+     await sendVerificationEmail({
+       email,
+-      callbackURL: '/auth/verify',
++      callbackURL: safeRedirectPath(redirectTo) ?? '/auth/verify',
+       fetchOptions: {
+         onRequest: () => setIsPending(true),
+         onResponse: () => setIsPending(false),
+diff --git a/src/components/auth/send-verification-email-form.tsx b/src/components/auth/send-verification-email-form.tsx
+index 2524eef..669fdac 100644
+--- a/src/components/auth/send-verification-email-form.tsx
++++ b/src/components/auth/send-verification-email-form.tsx
+@@ -8,8 +8,9 @@ import { useRouter } from 'next/navigation';
+ import { useState } from 'react';
+ import { toast } from 'sonner';
+ import { MailIcon } from 'lucide-react';
++import { safeRedirectPath } from '@/lib/safe-redirect';
+ 
+-export const SendVerificationEmailForm = () => {
++export const SendVerificationEmailForm = ({ redirectTo }: { redirectTo?: string | null }) => {
+   const [isPending, setIsPending] = useState(false);
+   const router = useRouter();
+ 
+@@ -24,7 +25,7 @@ export const SendVerificationEmailForm = () => {
+ 
+     await sendVerificationEmail({
+       email,
+-      callbackURL: '/auth/verify',
++      callbackURL: safeRedirectPath(redirectTo) ?? '/auth/verify',
+       fetchOptions: {
+         onRequest: () => {
+           setIsPending(true);
+diff --git a/src/components/auth/sign-in-oauth-button.tsx b/src/components/auth/sign-in-oauth-button.tsx
+index 15d8779..189b62f 100644
+--- a/src/components/auth/sign-in-oauth-button.tsx
++++ b/src/components/auth/sign-in-oauth-button.tsx
+@@ -3,15 +3,19 @@
+ import { useState } from 'react';
+ import { Button } from '@/components/ui/button';
+ import { signIn } from '@/lib/auth-client';
++import { safeRedirectPath } from '@/lib/safe-redirect';
+ 
+ interface SignInOauthButtonProps {
+   provider: 'google' | 'facebook';
+   signUp?: boolean;
++  /** Safe same-origin path to land on after the provider returns. Defaults to /events. */
++  redirectTo?: string;
+ }
+ 
+ export const SignInOauthButton = ({
+   provider,
+   signUp,
++  redirectTo,
+ }: SignInOauthButtonProps) => {
+   const [isPending, setIsPending] = useState(false);
+ 
+@@ -19,7 +23,7 @@ export const SignInOauthButton = ({
+     setIsPending(true);
+     await signIn.social({
+       provider,
+-      callbackURL: '/events',
++      callbackURL: safeRedirectPath(redirectTo) ?? '/events',
+       errorCallbackURL: '/auth/login/error',
+     });
+     setIsPending(false);
+diff --git a/src/components/dashboard/scanner/gate-sales-form.tsx b/src/components/dashboard/scanner/gate-sales-form.tsx
+new file mode 100644
+index 0000000..36a4265
+--- /dev/null
++++ b/src/components/dashboard/scanner/gate-sales-form.tsx
+@@ -0,0 +1,44 @@
++'use client';
++
++import { useState, useTransition } from 'react';
++import { toast } from 'sonner';
++import { Loader2 } from 'lucide-react';
++import { Button } from '@/components/ui/button';
++import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
++import { Label } from '@/components/ui/label';
++import { Switch } from '@/components/ui/switch';
++import { saveGateSales } from '@/actions/scanner-settings.actions';
++
++export function GateSalesForm({ eventId, initialEnabled, canEdit }: { eventId: string; initialEnabled: boolean; canEdit: boolean }) {
++  const [enabled, setEnabled] = useState(initialEnabled);
++  const [saved, setSaved] = useState(initialEnabled);
++  const [pending, start] = useTransition();
++  return (
++    <Card>
++      <CardHeader>
++        <CardTitle>Buy tickets at the gate</CardTitle>
++        <CardDescription>
++          Online ticket sales always close when the event starts. Turn this on to show visitors a
++          &ldquo;tickets are available at the gate&rdquo; notice on the event page from that moment until the event ends.
++          It is off by default, in which case the page simply says online sales have closed.
++        </CardDescription>
++      </CardHeader>
++      <CardContent className="space-y-4">
++        <div className="flex items-center gap-3">
++          <Switch id="gate-sales" checked={enabled} onCheckedChange={setEnabled} disabled={!canEdit || pending} />
++          <Label htmlFor="gate-sales" className="cursor-pointer">Show &ldquo;buy at the gate&rdquo; once the event has started</Label>
++        </div>
++        <p className="text-xs text-muted-foreground">
++          This only changes what the page says. To actually sell at the door, generate physical tickets for your team
++          to hand out &mdash; they can be generated until the event ends.
++        </p>
++        {canEdit ? (
++          <Button disabled={pending || enabled === saved} onClick={() => start(async () => {
++            const r = await saveGateSales({ eventId, enabled });
++            if (r.success) { setSaved(enabled); toast.success(r.message ?? 'Saved'); } else toast.error(r.message);
++          })}>{pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Save</Button>
++        ) : <p className="text-sm text-muted-foreground">Only the event owner can change this.</p>}
++      </CardContent>
++    </Card>
++  );
++}
+diff --git a/src/components/dashboard/staff/staff-events-list.tsx b/src/components/dashboard/staff/staff-events-list.tsx
+new file mode 100644
+index 0000000..c859833
+--- /dev/null
++++ b/src/components/dashboard/staff/staff-events-list.tsx
+@@ -0,0 +1,94 @@
++import Link from 'next/link';
++import { Calendar, MapPin, Pencil, Printer, QrCode, ExternalLink } from 'lucide-react';
++import { Badge } from '@/components/ui/badge';
++import { Button } from '@/components/ui/button';
++import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
++import { ROLE_LABELS } from '@/lib/staff/permissions';
++import type { StaffEventRow } from '@/lib/staff/access';
++
++const fmt = new Intl.DateTimeFormat('en-NG', { dateStyle: 'medium', timeStyle: 'short' });
++
++/**
++ * Events the signed-in user helps run as invited staff. Read-only identity + schedule: no sales,
++ * revenue, buyers or payout data is loaded for this view. Each action appears only when the
++ * membership grants it (the destination pages re-check on the server — buttons are convenience).
++ */
++export function StaffEventsList({ rows }: { rows: StaffEventRow[] }) {
++  if (rows.length === 0) {
++    return (
++      <Card>
++        <CardContent className="py-10 text-center text-sm text-muted-foreground">
++          No events are assigned to you yet. When an organizer gives you access to an event, it will show up here.
++        </CardContent>
++      </Card>
++    );
++  }
++
++  return (
++    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
++      {rows.map(({ event, organizer, role, permissions }) => {
++        const can = (p: (typeof permissions)[number]) => permissions.includes(p);
++        return (
++          <Card key={`${organizer.id}:${event.id}`}>
++            <CardHeader className="space-y-2">
++              <div className="flex flex-wrap items-center gap-2">
++                <Badge variant="secondary">{ROLE_LABELS[role]}</Badge>
++                <Badge variant="outline">{event.publishedStatus.replace(/_/g, ' ').toLowerCase()}</Badge>
++              </div>
++              <CardTitle className="text-lg leading-snug">{event.title}</CardTitle>
++              <p className="text-xs text-muted-foreground">Organized by {organizer.name}</p>
++            </CardHeader>
++            <CardContent className="space-y-4">
++              <div className="space-y-1 text-sm text-muted-foreground">
++                <p className="flex items-center gap-2">
++                  <Calendar className="h-4 w-4 shrink-0" />
++                  {fmt.format(event.startDateTime)}
++                </p>
++                {event.venueName && (
++                  <p className="flex items-center gap-2">
++                    <MapPin className="h-4 w-4 shrink-0" />
++                    {event.venueName}
++                  </p>
++                )}
++              </div>
++              <div className="flex flex-wrap gap-2">
++                {can('SCAN_TICKETS') && (
++                  <Button asChild size="sm">
++                    <Link href={`/dashboard/scanner/${event.id}`}>
++                      <QrCode className="mr-1.5 h-4 w-4" />
++                      Scanner
++                    </Link>
++                  </Button>
++                )}
++                {can('MANAGE_EVENTS') && (
++                  <Button asChild size="sm" variant="outline">
++                    <Link href={`/dashboard/events/${event.id}/edit`}>
++                      <Pencil className="mr-1.5 h-4 w-4" />
++                      Edit details
++                    </Link>
++                  </Button>
++                )}
++                {can('GENERATE_TICKETS') && (
++                  <Button asChild size="sm" variant="outline">
++                    <Link href={`/dashboard/events/${event.id}/tickets/generate`}>
++                      <Printer className="mr-1.5 h-4 w-4" />
++                      Physical tickets
++                    </Link>
++                  </Button>
++                )}
++                {event.publishedStatus === 'PUBLISHED' && event.slug && (
++                  <Button asChild size="sm" variant="ghost">
++                    <Link href={`/events/${event.slug}`}>
++                      <ExternalLink className="mr-1.5 h-4 w-4" />
++                      View page
++                    </Link>
++                  </Button>
++                )}
++              </div>
++            </CardContent>
++          </Card>
++        );
++      })}
++    </div>
++  );
++}
+diff --git a/src/components/dashboard/staff/staff-teams-card.tsx b/src/components/dashboard/staff/staff-teams-card.tsx
+new file mode 100644
+index 0000000..608bf83
+--- /dev/null
++++ b/src/components/dashboard/staff/staff-teams-card.tsx
+@@ -0,0 +1,49 @@
++import Link from 'next/link';
++import { Calendar, QrCode, Users } from 'lucide-react';
++import { Badge } from '@/components/ui/badge';
++import { Button } from '@/components/ui/button';
++import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
++import { ROLE_LABELS } from '@/lib/staff/permissions';
++import type { StaffSummary } from '@/lib/staff/access';
++
++/** Shown on the dashboard home for people who are on one or more organizer teams. */
++export function StaffTeamsCard({ summary }: { summary: StaffSummary }) {
++  if (summary.teams.length === 0) return null;
++  return (
++    <Card className="mb-6 border-primary/30">
++      <CardHeader>
++        <CardTitle className="flex items-center gap-2 text-lg">
++          <Users className="h-5 w-5" />
++          Your teams
++        </CardTitle>
++        <CardDescription>You help run events for these organizers. Your own account is unchanged.</CardDescription>
++      </CardHeader>
++      <CardContent className="space-y-4">
++        <ul className="space-y-2">
++          {summary.teams.map((t) => (
++            <li key={`${t.organizerId}:${t.role}`} className="flex flex-wrap items-center gap-2 text-sm">
++              <span className="font-medium">{t.organizerName}</span>
++              <Badge variant="secondary">{ROLE_LABELS[t.role]}</Badge>
++            </li>
++          ))}
++        </ul>
++        <div className="flex flex-wrap gap-2">
++          <Button asChild size="sm">
++            <Link href="/dashboard/events">
++              <Calendar className="mr-1.5 h-4 w-4" />
++              View team events
++            </Link>
++          </Button>
++          {summary.can.scan && (
++            <Button asChild size="sm" variant="outline">
++              <Link href="/dashboard/scanner">
++                <QrCode className="mr-1.5 h-4 w-4" />
++                Open scanner
++              </Link>
++            </Button>
++          )}
++        </div>
++      </CardContent>
++    </Card>
++  );
++}
+diff --git a/src/components/events/clientside/event-ticket-booking.tsx b/src/components/events/clientside/event-ticket-booking.tsx
+index d0bfb3b..13f52f7 100644
+--- a/src/components/events/clientside/event-ticket-booking.tsx
++++ b/src/components/events/clientside/event-ticket-booking.tsx
+@@ -47,6 +47,8 @@ interface EventTicketBookingProps {
+     endDateTime?: string;
+     slug: string;
+     attendeeLimit?: number;
++    // Organizer opt-in: after the start, say tickets are sold at the gate instead of "sales closed".
++    gateSalesEnabled?: boolean;
+     venue?: {
+       name: string;
+       city?: {
+@@ -286,13 +288,35 @@ export function EventTicketBooking({
+   const isEventFull =
+     event.attendeeLimit && currentAttendees >= event.attendeeLimit;
+ 
++  // The page only renders this card until the event ends, so "past" here means "started": online sales
++  // are closed, and the organizer can opt in to telling visitors tickets are sold at the gate.
+   if (isEventPast) {
++    const ended = !!event.endDateTime && new Date(event.endDateTime).getTime() < Date.now();
++    if (event.gateSalesEnabled && !ended) {
++      return (
++        <Card className="sticky top-6">
++          <CardHeader>
++            <CardTitle className="flex items-center gap-2">
++              <Ticket className="h-5 w-5" />
++              Tickets at the gate
++            </CardTitle>
++          </CardHeader>
++          <CardContent>
++            <p className="text-sm text-muted-foreground">
++              This event is under way. Online sales have closed, but tickets are available to buy at the gate.
++            </p>
++          </CardContent>
++        </Card>
++      );
++    }
+     return (
+       <Card className="sticky top-6">
+         <CardContent className="p-6">
+           <Alert>
+             <AlertCircle className="h-4 w-4" />
+-            <AlertDescription>This event has already ended.</AlertDescription>
++            <AlertDescription>
++              {ended ? 'This event has already ended.' : 'This event has started, so online ticket sales have closed.'}
++            </AlertDescription>
+           </Alert>
+         </CardContent>
+       </Card>
+diff --git a/src/components/events/edit-event-form.tsx b/src/components/events/edit-event-form.tsx
+index 64dec24..e28bc44 100644
+--- a/src/components/events/edit-event-form.tsx
++++ b/src/components/events/edit-event-form.tsx
+@@ -120,6 +120,8 @@ interface EditEventFormProps {
+   isEditing?: boolean;
+   userRole?: string;
+   userSubRole?: string;
++  /** Team member editing an event that has already started: date/time, prices and ticket types are read-only. */
++  staffLocked?: boolean;
+ }
+ 
+ export function EditEventForm({
+@@ -127,6 +129,7 @@ export function EditEventForm({
+   isEditing = true,
+   userRole = "USER",
+   userSubRole = "ORDINARY",
++  staffLocked = false,
+ }: EditEventFormProps) {
+   const eventData = initialData;
+   const router = useRouter();
+@@ -542,14 +545,22 @@ export function EditEventForm({
+           }
+         }
+ 
+-        // Handle standard event ticket types
++        // Handle standard event ticket types. Each action reports success/failure (a team member can be
++        // refused, e.g. prices are locked once the event starts), so surface that instead of ignoring it.
++        const ticketProblems: string[] = [];
++        let ticketsSentForReview = false;
++        const track = (r: { success: boolean; message?: string; sentForReview?: boolean } | undefined) => {
++          if (!r) return;
++          if (!r.success) ticketProblems.push(r.message || "A ticket change was not saved.");
++          else if (r.sentForReview) ticketsSentForReview = true;
++        };
+         if (isStandardEvent) {
+           try {
+             // Delete removed ticket types
+             for (const deletedId of deletedTicketTypes) {
+               if (!deletedId.startsWith("temp-")) {
+                 console.log("Deleting ticket type:", deletedId);
+-                await deleteTicketType(deletedId);
++                track(await deleteTicketType(deletedId));
+               }
+             }
+ 
+@@ -560,7 +571,7 @@ export function EditEventForm({
+               if (ticketType.id && !ticketType.id.startsWith("temp-")) {
+                 // Update existing
+                 console.log("Updating ticket type:", ticketType.id);
+-                await updateTicketType({
++                track(await updateTicketType({
+                   id: ticketType.id,
+                   eventId,
+                   name: ticketType.name,
+@@ -570,17 +581,17 @@ export function EditEventForm({
+                   ...(ticketType.physicalQuantity !== ticketType.physicalQuantityOriginal
+                     ? { physicalQuantity: parseInt((ticketType.physicalQuantity ?? 0).toString(), 10) }
+                     : {}),
+-                });
++                }));
+               } else {
+                 // Create new
+                 console.log("Creating new ticket type");
+-                await createTicketType({
++                track(await createTicketType({
+                   eventId,
+                   name: ticketType.name,
+                   price: parseFloat(ticketType.price.toString()),
+                   quantity: parseInt(ticketType.quantity.toString(), 10),
+                   physicalQuantity: parseInt((ticketType.physicalQuantity ?? 0).toString(), 10),
+-                });
++                }));
+               }
+             }
+           } catch (ticketError) {
+@@ -589,7 +600,18 @@ export function EditEventForm({
+           }
+         }
+ 
+-        toast.success(result.message || "Event updated successfully");
++        if (ticketProblems.length > 0) {
++          toast.error(
++            `Event details were saved, but some ticket changes were not: ${Array.from(new Set(ticketProblems)).join(" ")}`,
++          );
++        } else {
++          toast.success(result.message || "Event updated successfully");
++        }
++        if (ticketsSentForReview) {
++          toast.info(
++            "Ticket prices or ticket types changed, so this event is back in review and hidden from the public site until it is approved.",
++          );
++        }
+         const redirectPath =
+           userRole === "ADMIN" && ["STAFF", "SUPER_ADMIN"].includes(userSubRole)
+             ? "/admin/dashboard/events"
+@@ -637,6 +659,7 @@ export function EditEventForm({
+         return (
+           <EventSchedule
+             formData={formData}
++            lockSchedule={staffLocked}
+             updateFormData={updateFormData}
+             onNext={handleNext}
+             onPrevious={handlePrevious}
+@@ -674,6 +697,7 @@ export function EditEventForm({
+           return (
+             <EventTickets
+               formData={formData}
++              lockPricing={staffLocked}
+               ticketTypes={ticketTypes}
+               setTicketTypes={(tickets, deleted) =>
+                 handleTicketTypeChange(tickets, deleted)
+diff --git a/src/components/events/event-schedule.tsx b/src/components/events/event-schedule.tsx
+index 3dbdfef..2feb268 100644
+--- a/src/components/events/event-schedule.tsx
++++ b/src/components/events/event-schedule.tsx
+@@ -68,6 +68,8 @@ type FormValues = z.infer<typeof formSchema>;
+ 
+ interface EventScheduleProps {
+   formData: any;
++  /** Team member editing after the event started: start and end cannot change. */
++  lockSchedule?: boolean;
+   updateFormData: (data: Partial<FormValues>) => void;
+   onNext: () => void;
+   onPrevious: () => void;
+@@ -75,6 +77,7 @@ interface EventScheduleProps {
+ 
+ export function EventSchedule({
+   formData,
++  lockSchedule = false,
+   updateFormData,
+   onNext,
+   onPrevious,
+@@ -195,6 +198,11 @@ export function EventSchedule({
+ 
+       <Form {...form}>
+         <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
++          {lockSchedule && (
++            <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
++              This event has started, so its date and time are locked. Only the event owner can change them.
++            </p>
++          )}
+           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+             {/* Start Date and Time */}
+             <div className="space-y-4">
+@@ -207,6 +215,7 @@ export function EventSchedule({
+                     <DatePicker
+                       date={field.value}
+                       onSelect={handleStartDateChange}
++                      disabled={lockSchedule}
+                     />
+                     <FormDescription>
+                       The date when your event starts.
+@@ -225,6 +234,7 @@ export function EventSchedule({
+                     <FormControl>
+                       <Input
+                         type="time"
++                        disabled={lockSchedule}
+                         value={safeFormat(field.value, 'HH:mm')}
+                         onChange={(e) => {
+                           // Empty/partial value while typing -> ignore, keep last valid date
+@@ -268,6 +278,7 @@ export function EventSchedule({
+                     <DatePicker
+                       date={field.value}
+                       onSelect={handleEndDateChange}
++                      disabled={lockSchedule}
+                     />
+                     <FormDescription>
+                       The date when your event ends.
+@@ -286,6 +297,7 @@ export function EventSchedule({
+                     <FormControl>
+                       <Input
+                         type="time"
++                        disabled={lockSchedule}
+                         value={safeFormat(field.value, 'HH:mm')}
+                         onChange={(e) => {
+                           const newEnd = applyTimeString(
+diff --git a/src/components/events/event-tickets.tsx b/src/components/events/event-tickets.tsx
+index 86f7c97..5780a7b 100644
+--- a/src/components/events/event-tickets.tsx
++++ b/src/components/events/event-tickets.tsx
+@@ -76,6 +76,8 @@ interface EventTicketsProps {
+   onNext: () => void;
+   onPrevious: () => void;
+   isEditMode?: boolean;
++  /** Team member editing after the event started: prices and the set of ticket types cannot change. */
++  lockPricing?: boolean;
+ }
+ 
+ export function EventTickets({
+@@ -85,6 +87,7 @@ export function EventTickets({
+   onNext,
+   onPrevious,
+   isEditMode = false,
++  lockPricing = false,
+ }: EventTicketsProps) {
+   const [isDialogOpen, setIsDialogOpen] = useState(false);
+   const [isEditMode_Dialog, setIsEditMode_Dialog] = useState(false);
+@@ -346,6 +349,13 @@ export function EventTickets({
+         </p>
+       </div>
+ 
++      {lockPricing && (
++        <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
++          This event has started. Ticket prices are locked, and ticket types cannot be added or removed &mdash; only the
++          event owner can do that. You can still change names and quantities.
++        </p>
++      )}
++
+       {/* Ticket types list */}
+       <div className="space-y-4">
+         {ticketTypes.length === 0 ? (
+@@ -441,9 +451,9 @@ export function EventTickets({
+                     <Button
+                       variant="destructive"
+                       size="sm"
+-                      disabled={!canDelete}
++                      disabled={!canDelete || lockPricing}
+                       onClick={() => {
+-                        if (canDelete) {
++                        if (canDelete && !lockPricing) {
+                           setDeleteIndex(index);
+                           setIsDeleteDialogOpen(true);
+                         } else {
+@@ -469,6 +479,7 @@ export function EventTickets({
+             setIsDialogOpen(true);
+           }}
+           className="mt-4"
++          disabled={lockPricing}
+         >
+           <Plus className="h-4 w-4 mr-1" />
+           Add Ticket Type
+@@ -549,13 +560,15 @@ export function EventTickets({
+                         step="0.01"
+                         placeholder="e.g., 1000"
+                         {...field}
+-                        disabled={formData.isFree}
++                        disabled={formData.isFree || (lockPricing && isEditMode_Dialog)}
+                       />
+                     </FormControl>
+                     <FormDescription>
+                       {formData.isFree
+                         ? 'This is a free event, so the price is set to 0.'
+-                        : isEditMode_Dialog &&
++                        : lockPricing
++                          ? 'Prices are locked now that the event has started.'
++                          : isEditMode_Dialog &&
+                             editIndex !== null &&
+                             ticketTypes[editIndex]?.soldCount > 0
+                           ? 'Price changes will only affect new ticket purchases.'
+diff --git a/src/components/layout/sidebar.tsx b/src/components/layout/sidebar.tsx
+index fdcb4a1..e9d2224 100644
+--- a/src/components/layout/sidebar.tsx
++++ b/src/components/layout/sidebar.tsx
+@@ -45,6 +45,8 @@ import {
+ import Link from 'next/link';
+ import { usePathname } from 'next/navigation';
+ import { useEffect, useState } from 'react';
++import { getMyStaffSummaryAction } from '@/actions/staff.actions';
++import type { StaffSummary } from '@/lib/staff/access';
+ 
+ interface SidebarProps {
+   user: AuthUser;
+@@ -69,9 +71,25 @@ export function Sidebar({
+   onMobileClose,
+ }: SidebarProps) {
+   const [expandedSections, setExpandedSections] = useState<string[]>([]);
++  const [staff, setStaff] = useState<StaffSummary | null>(null);
+   const pathname = usePathname();
+   const isAdminDashboard = pathname.startsWith('/admin');
+ 
++  // Team membership never changes a user's own role (they stay "ordinary"), so the menu can't be
++  // derived from subRole. Ask the server which teams this user is on — fresh on every page, so the
++  // links appear right after an invitation is accepted (the session cookie is cached for minutes).
++  const mayBeTeamMember = !isAdminDashboard && user.role === 'USER' && user.subRole !== 'ORGANIZER';
++  useEffect(() => {
++    if (!mayBeTeamMember) return;
++    let cancelled = false;
++    getMyStaffSummaryAction().then((r) => {
++      if (!cancelled && r.success) setStaff(r.data);
++    });
++    return () => {
++      cancelled = true;
++    };
++  }, [mayBeTeamMember, pathname]);
++
+   // Close sidebar on ESC key
+   useEffect(() => {
+     function handleEsc(e: KeyboardEvent) {
+@@ -449,12 +467,47 @@ export function Sidebar({
+   const userIsOrganizer = isOrganizer(user);
+   const isAdmin = user.role === 'ADMIN';
+ 
++  // Invited team members: only what their membership grants (scanner / physical tickets are
++  // shown only when some membership allows them; the pages re-check on the server).
++  const isTeamMember = mayBeTeamMember && !!staff && staff.teams.length > 0;
++  const teamNavItems: NavItem[] = isTeamMember
++    ? [
++        {
++          title: 'Team Events',
++          href: '/dashboard/events',
++          icon: <Calendar className="w-5 h-5" />,
++        },
++        ...(staff!.can.scan
++          ? [
++              {
++                title: 'Scanner',
++                href: '/dashboard/scanner',
++                icon: <ScanQrCode className="w-5 h-5" />,
++              },
++            ]
++          : []),
++        ...(staff!.can.generate
++          ? [
++              {
++                title: 'Physical Tickets',
++                href: '/dashboard/ticket-generation',
++                icon: <Printer className="w-5 h-5" />,
++              },
++            ]
++          : []),
++      ]
++    : [];
++
+   // FIXED: Admin users should NOT see organizer items
+   const navItems = isAdminDashboard
+     ? adminNavItems
+     : [
+-        ...userNavItems,
++        // "My Events" is the organizer's own list; team members get "Team Events" instead.
++        ...(isTeamMember
++          ? userNavItems.filter((item) => item.title !== 'My Events')
++          : userNavItems),
+         ...(userIsOrganizer && !isAdmin ? organizerNavItems : []),
++        ...teamNavItems,
+       ];
+ 
+   const getSectionId = (item: NavItem) => {
+@@ -608,7 +661,7 @@ export function Sidebar({
+                 <p className="text-xs text-gray-500 truncate">{user.email}</p>
+                 {/* Show user role for debugging */}
+                 <p className="text-xs text-blue-500">
+-                  {user.role} - {user.subRole}
++                  {isTeamMember ? 'Team member' : `${user.role} - ${user.subRole}`}
+                 </p>
+               </div>
+             </div>
+diff --git a/src/lib/auth-invite-context.ts b/src/lib/auth-invite-context.ts
+new file mode 100644
+index 0000000..a9676b0
+--- /dev/null
++++ b/src/lib/auth-invite-context.ts
+@@ -0,0 +1,17 @@
++import { AsyncLocalStorage } from 'node:async_hooks';
++
++/**
++ * Request-scoped marker set ONLY by `signUpWithInviteAction`, after it has validated a live staff
++ * invitation token for exactly this address. While it is active, the user created by the auth
++ * layer is stored as email-verified (the invitation email already proved mailbox ownership), and
++ * no separate verification email is sent.
++ *
++ * It lives in AsyncLocalStorage rather than a global so it can never leak to another request, and
++ * the auth hook still checks that the created user's email equals the validated one.
++ */
++export const inviteVerifiedEmail = new AsyncLocalStorage<{ email: string }>();
++
++export function isInviteVerified(email: string): boolean {
++  const ctx = inviteVerifiedEmail.getStore();
++  return !!ctx && ctx.email === email.trim().toLowerCase();
++}
+diff --git a/src/lib/auth.ts b/src/lib/auth.ts
+index 741e3c7..2536bb4 100644
+--- a/src/lib/auth.ts
++++ b/src/lib/auth.ts
+@@ -13,6 +13,8 @@ import { hashPassword, verifyPassword } from '@/lib/bcrypt';
+ import { normalizeName } from '@/lib/utils';
+ import { ac, roles } from '@/lib/permissions';
+ import { sendEmailAction } from '@/actions/send-email.action';
++import { isInviteVerified } from '@/lib/auth-invite-context';
++import { safeRedirectPath } from '@/lib/safe-redirect';
+ 
+ const options = {
+   database: prismaAdapter(prisma, {
+@@ -23,8 +25,14 @@ const options = {
+     expiresIn: 60 * 60,
+     autoSignInAfterVerification: true,
+     sendVerificationEmail: async ({ user, url }) => {
++      // Signed up through a staff invitation: the invitation email already proved the mailbox.
++      if (user.emailVerified) return;
++
+       const link = new URL(url);
+-      link.searchParams.set('callbackURL', '/auth/verify');
++      // Keep a safe destination the caller asked for (e.g. the staff-invite accept page) so the
++      // verification link lands back in the flow; otherwise use the default verify screen.
++      const requested = safeRedirectPath(link.searchParams.get('callbackURL'));
++      link.searchParams.set('callbackURL', requested && requested !== '/' ? requested : '/auth/verify');
+ 
+       const result = await sendEmailAction({
+         to: user.email,
+@@ -107,6 +115,12 @@ const options = {
+             return { data: { ...user, role: 'ADMIN' } };
+           }
+ 
++          // Only set inside signUpWithInviteAction after a live invitation token was validated
++          // for this exact address (see auth-invite-context.ts).
++          if (isInviteVerified(user.email)) {
++            return { data: { ...user, emailVerified: true } };
++          }
++
+           return { data: user };
+         },
+       },
+diff --git a/src/lib/email/templates/staff-invite-email.ts b/src/lib/email/templates/staff-invite-email.ts
+index 4fc9f2f..2687d82 100644
+--- a/src/lib/email/templates/staff-invite-email.ts
++++ b/src/lib/email/templates/staff-invite-email.ts
+@@ -6,7 +6,7 @@ export function staffInviteEmail(p: { organizerName: string; roleLabel: string;
+   <div style="max-width:520px;margin:auto;background:#fff;border-radius:10px;padding:28px">
+     <h2 style="margin-top:0">You've been invited to join a team</h2>
+     <p><strong>${esc(p.organizerName)}</strong> invited you as <strong>${esc(p.roleLabel)}</strong> on MyEvent.</p>
+-    <p>Sign in (or create an account) with <em>this email address</em> and accept the invitation:</p>
++    <p>Open the invitation to create your account (or sign in if you already have one) using <em>this email address</em> — you'll join the team automatically:</p>
+     <p style="text-align:center;margin:28px 0"><a href="${esc(p.acceptUrl)}" style="background:#111;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;display:inline-block">Accept invitation</a></p>
+     <p style="color:#666;font-size:13px">This link expires in ${p.expiresInDays} days and can be used once. Accepting does not change your own account type. If you weren't expecting this, you can ignore this email.</p>
+   </div></body></html>`;
+diff --git a/src/lib/event-status.ts b/src/lib/event-status.ts
+index a1f4e58..7ddf8ee 100644
+--- a/src/lib/event-status.ts
++++ b/src/lib/event-status.ts
+@@ -20,3 +20,8 @@ export function eventEndInstant(e: EventTimes): Date {
+ export function hasEventEnded(e: EventTimes, now: Date = new Date()): boolean {
+   return now.getTime() > eventEndInstant(e).getTime();
+ }
++
++/** True from the moment the event starts (inclusive). Online sales and staff schedule/price edits key off this. */
++export function hasEventStarted(e: Pick<EventTimes, 'startDateTime'>, now: Date = new Date()): boolean {
++  return now.getTime() >= new Date(e.startDateTime).getTime();
++}
+diff --git a/src/lib/safe-redirect.ts b/src/lib/safe-redirect.ts
+new file mode 100644
+index 0000000..aa1009e
+--- /dev/null
++++ b/src/lib/safe-redirect.ts
+@@ -0,0 +1,40 @@
++// Same-origin redirect targets only. Used for `?redirectTo=` on the auth screens, the
++// middleware and the staff-invite flow, so a crafted link can never bounce a user to
++// another site (open redirect) or back into an auth screen (loop).
++
++const MAX_LENGTH = 2048;
++// Control characters and backslashes (browsers treat "\" like "/", so "/\evil.com" is cross-origin).
++const FORBIDDEN = /[\u0000-\u001f\u007f\\]/;
++// Never send a signed-in user back to a sign-in / sign-up screen.
++const AUTH_SCREEN = /^\/auth(\/|\?|#|$)/;
++
++/** Returns a safe same-origin path (with query/hash) or `null` when the input is not acceptable. */
++export function safeRedirectPath(input: string | null | undefined): string | null {
++  if (typeof input !== 'string') return null;
++  const value = input.trim();
++  if (value.length === 0 || value.length > MAX_LENGTH) return null;
++  if (!value.startsWith('/') || value.startsWith('//')) return null;
++  if (FORBIDDEN.test(value)) return null;
++  if (AUTH_SCREEN.test(value)) return null;
++  try {
++    // Must still resolve to the same origin once parsed.
++    const base = 'http://redirect.invalid';
++    if (new URL(value, base).origin !== base) return null;
++  } catch {
++    return null;
++  }
++  return value;
++}
++
++/** Append `redirectTo` (and optionally a pre-filled email) to an auth-screen URL. */
++export function authUrl(
++  screen: '/auth/login' | '/auth/register',
++  opts: { redirectTo?: string | null; email?: string | null } = {},
++): string {
++  const params = new URLSearchParams();
++  const redirectTo = safeRedirectPath(opts.redirectTo);
++  if (redirectTo) params.set('redirectTo', redirectTo);
++  if (opts.email) params.set('email', opts.email);
++  const qs = params.toString();
++  return qs ? `${screen}?${qs}` : screen;
++}
+diff --git a/src/lib/staff/access.ts b/src/lib/staff/access.ts
+index 267c0fa..dd5d893 100644
+--- a/src/lib/staff/access.ts
++++ b/src/lib/staff/access.ts
+@@ -6,7 +6,7 @@
+ // permission. Hiding menu items is never relied upon.
+ 
+ import { prisma } from '@/lib/prisma';
+-import type { Prisma, PrismaClient, StaffPermission } from '@/generated/prisma';
++import type { Prisma, PrismaClient, StaffPermission, StaffRole } from '@/generated/prisma';
+ import { ALL_STAFF_PERMISSIONS } from '@/lib/staff/permissions';
+ 
+ type Db = PrismaClient | Prisma.TransactionClient;
+@@ -110,6 +110,108 @@ export async function requireEventOwnerOrAdmin(
+   return access as EventAccess;
+ }
+ 
++export interface StaffEventRow {
++  event: {
++    id: string;
++    title: string;
++    slug: string | null;
++    startDateTime: Date;
++    endDateTime: Date;
++    publishedStatus: string;
++    coverImageUrl: string | null;
++    venueName: string | null;
++  };
++  organizer: { id: string; name: string };
++  staffId: string;
++  role: StaffRole;
++  permissions: StaffPermission[];
++}
++
++/**
++ * Every event the user can see as ACTIVE staff, with the role and permissions that apply to it.
++ * Authority is read from the database on each call (revoking a membership removes the events at
++ * once). No financial data is selected — staff screens only ever need identity + schedule.
++ */
++export async function listStaffEvents(userId: string, db: Db = prisma): Promise<StaffEventRow[]> {
++  const memberships = await db.organizerStaff.findMany({
++    where: { userId, status: 'ACTIVE', permissions: { has: 'VIEW_EVENTS' } },
++    select: {
++      id: true,
++      organizerId: true,
++      role: true,
++      permissions: true,
++      allEvents: true,
++      organizer: { select: { id: true, name: true, email: true } },
++      events: { select: { eventId: true } },
++    },
++  });
++  const scoped = memberships.filter((m) => m.allEvents || m.events.length > 0);
++  if (scoped.length === 0) return [];
++
++  const events = await db.event.findMany({
++    where: {
++      OR: scoped.map((m) => ({
++        userId: m.organizerId,
++        ...(m.allEvents ? {} : { id: { in: m.events.map((e) => e.eventId) } }),
++      })),
++    },
++    select: {
++      id: true,
++      title: true,
++      slug: true,
++      userId: true,
++      startDateTime: true,
++      endDateTime: true,
++      publishedStatus: true,
++      coverImageUrl: true,
++      venue: { select: { name: true } },
++    },
++    orderBy: { startDateTime: 'desc' },
++    take: 500,
++  });
++
++  const rows: StaffEventRow[] = [];
++  for (const ev of events) {
++    const m = scoped.find((s) => s.organizerId === ev.userId && (s.allEvents || s.events.some((e) => e.eventId === ev.id)));
++    if (!m) continue;
++    rows.push({
++      event: {
++        id: ev.id,
++        title: ev.title,
++        slug: ev.slug,
++        startDateTime: ev.startDateTime,
++        endDateTime: ev.endDateTime,
++        publishedStatus: String(ev.publishedStatus),
++        coverImageUrl: ev.coverImageUrl,
++        venueName: ev.venue?.name ?? null,
++      },
++      organizer: { id: m.organizer.id, name: m.organizer.name || m.organizer.email },
++      staffId: m.id,
++      role: m.role,
++      permissions: m.permissions,
++    });
++  }
++  return rows;
++}
++
++export interface StaffSummary {
++  teams: { organizerId: string; organizerName: string; role: StaffRole }[];
++  can: { scan: boolean; generate: boolean; manage: boolean };
++}
++
++/** Lightweight "am I on someone's team, and what can I do" for navigation. */
++export async function getStaffSummary(userId: string, db: Db = prisma): Promise<StaffSummary> {
++  const memberships = await db.organizerStaff.findMany({
++    where: { userId, status: 'ACTIVE' },
++    select: { organizerId: true, role: true, permissions: true, organizer: { select: { name: true, email: true } } },
++  });
++  const has = (p: StaffPermission) => memberships.some((m) => m.permissions.includes(p));
++  return {
++    teams: memberships.map((m) => ({ organizerId: m.organizerId, organizerName: m.organizer.name || m.organizer.email, role: m.role })),
++    can: { scan: has('SCAN_TICKETS'), generate: has('GENERATE_TICKETS'), manage: has('MANAGE_EVENTS') },
++  };
++}
++
+ /** Event ids a user can act on through staff memberships (owner events excluded). */
+ export async function listStaffEventIds(
+   userId: string,
+diff --git a/src/lib/staff/event-edit-policy.ts b/src/lib/staff/event-edit-policy.ts
+new file mode 100644
+index 0000000..beef939
+--- /dev/null
++++ b/src/lib/staff/event-edit-policy.ts
+@@ -0,0 +1,65 @@
++// Rules for what a team member (staff Manager) may change on an event they do not own.
++// Pure functions so the server actions, the edit page and the tests all share one definition.
++//
++//  * Small edits (description, images, venue text, ...) never take a published event offline.
++//  * Changing the date/time, or ticket prices / the set of ticket types, sends it back to review.
++//  * Once the event has started, staff cannot change the date/time, prices or ticket types at all.
++//
++// Organizers and admins are not governed by this module.
++
++export const SCHEDULE_LOCKED_MESSAGE =
++  'This event has started, so only the organizer can change its date or time.';
++export const PRICING_LOCKED_MESSAGE =
++  'This event has started, so only the organizer can change ticket prices or add or remove ticket types.';
++
++type DateLike = Date | string | number | null | undefined;
++
++// Compared to the minute: the edit form works in minutes, and a stored value with seconds must not
++// count as "changed" just because it round-tripped through a time picker.
++const minute = (d: DateLike): number | null => {
++  if (d === null || d === undefined || d === '') return null;
++  const t = new Date(d).getTime();
++  return Number.isNaN(t) ? null : Math.floor(t / 60_000);
++};
++
++/** True when a submitted start or end differs from what is stored. A field that is not submitted is unchanged. */
++export function scheduleChanged(
++  existing: { startDateTime: DateLike; endDateTime: DateLike },
++  next: { startDateTime?: DateLike; endDateTime?: DateLike },
++): boolean {
++  const differs = (a: DateLike, b: DateLike) => {
++    if (b === undefined) return false;
++    return minute(a) !== minute(b);
++  };
++  return differs(existing.startDateTime, next.startDateTime) || differs(existing.endDateTime, next.endDateTime);
++}
++
++export type StaffEventStatus = 'PUBLISHED' | 'PENDING_REVIEW' | 'DRAFT';
++
++/** Publish status after a staff save of the event details. */
++export function staffEventStatus(p: {
++  existing: string;
++  requested?: string | null;
++  scheduleChanged: boolean;
++}): StaffEventStatus {
++  if (p.requested === 'DRAFT') return 'DRAFT';
++  if (p.existing === 'PUBLISHED' && !p.scheduleChanged) return 'PUBLISHED';
++  return 'PENDING_REVIEW';
++}
++
++export type StaffTicketChange =
++  | { kind: 'create' }
++  | { kind: 'delete' }
++  | { kind: 'update'; priceChanged: boolean };
++
++export type StaffTicketDecision =
++  | { allowed: true; needsReview: boolean }
++  | { allowed: false; message: string };
++
++/** Whether a staff member may make this ticket-type change now, and whether it sends the event back to review. */
++export function staffTicketChangeDecision(started: boolean, change: StaffTicketChange): StaffTicketDecision {
++  const touchesPricing = change.kind !== 'update' || change.priceChanged;
++  if (!touchesPricing) return { allowed: true, needsReview: false }; // name / quantity only
++  if (started) return { allowed: false, message: PRICING_LOCKED_MESSAGE };
++  return { allowed: true, needsReview: true };
++}
+diff --git a/src/lib/staff/service.ts b/src/lib/staff/service.ts
+index 9d575dd..bb42e09 100644
+--- a/src/lib/staff/service.ts
++++ b/src/lib/staff/service.ts
+@@ -116,7 +116,62 @@ export async function acceptInvite(user: { id: string; email: string }, token: s
+     data: { status: 'ACTIVE', userId: user.id, acceptedAt: now, inviteTokenHash: null, inviteExpiresAt: null },
+   });
+   if (r.count !== 1) throw new StaffError('This invitation is no longer valid', 'NOT_FOUND');
+-  return { organizerId: row.organizerId, staffId: row.id };
++  return { organizerId: row.organizerId, staffId: row.id, role: row.role };
++}
++
++export type InvitePreview =
++  | { state: 'INVALID' }
++  | { state: 'EXPIRED'; organizerName: string }
++  | {
++      state: 'VALID';
++      email: string;
++      role: StaffRole;
++      organizerName: string;
++      allEvents: boolean;
++      eventCount: number;
++      /** True when someone already registered with the invited address (→ sign in instead of sign up). */
++      accountExists: boolean;
++    };
++
++/**
++ * What the invitation landing page may show to whoever holds the link, BEFORE they sign in.
++ * The token is a 256-bit secret mailed to the invitee, so showing the invited address, organizer
++ * and role to its holder discloses nothing they weren't already sent. Anything that is not a live
++ * invitation returns the same opaque INVALID (a used token is cleared on accept, so it cannot be
++ * told apart from a made-up one — by design).
++ */
++export async function previewInvite(token: string, db: PrismaClient = prisma, now = new Date()): Promise<InvitePreview> {
++  if (!token || token.length > 200) return { state: 'INVALID' };
++  const row = await db.organizerStaff.findUnique({
++    where: { inviteTokenHash: hashInviteToken(token) },
++    include: { organizer: { select: { name: true, email: true } }, _count: { select: { events: true } } },
++  });
++  if (!row || row.status !== 'PENDING') return { state: 'INVALID' };
++  const organizerName = row.organizer.name || row.organizer.email;
++  if (!row.inviteExpiresAt || row.inviteExpiresAt <= now) return { state: 'EXPIRED', organizerName };
++  const existing = await db.user.findFirst({ where: { email: { equals: row.email, mode: 'insensitive' } }, select: { id: true } });
++  return {
++    state: 'VALID',
++    email: row.email,
++    role: row.role,
++    organizerName,
++    allEvents: row.allEvents,
++    eventCount: row._count.events,
++    accountExists: !!existing,
++  };
++}
++
++/**
++ * Proof-of-mailbox for sign-up: returns the invitation only if `token` is live (pending, unexpired).
++ * Possessing the mailed token proves the person controls the invited inbox, which is what email
++ * verification would otherwise establish. The caller must then register EXACTLY `row.email`.
++ */
++export async function requirePendingInvite(token: string, db: PrismaClient = prisma, now = new Date()) {
++  if (!token || token.length > 200) throw new StaffError('Invalid invitation', 'NOT_FOUND');
++  const row = await db.organizerStaff.findUnique({ where: { inviteTokenHash: hashInviteToken(token) } });
++  if (!row || row.status !== 'PENDING') throw new StaffError('This invitation is no longer valid', 'NOT_FOUND');
++  if (!row.inviteExpiresAt || row.inviteExpiresAt <= now) throw new StaffError('This invitation has expired — ask the organizer to resend it', 'EXPIRED');
++  return row;
+ }
+ 
+ export async function updateStaff(
+diff --git a/src/middleware.ts b/src/middleware.ts
+index 7ad115c..da97e5d 100644
+--- a/src/middleware.ts
++++ b/src/middleware.ts
+@@ -1,4 +1,5 @@
+ import { NextRequest, NextResponse } from 'next/server';
++import { safeRedirectPath } from '@/lib/safe-redirect';
+ 
+ const protectedRoutes = ['/dashboard', '/admin'];
+ const authRoutes = [
+@@ -135,7 +136,9 @@ export async function middleware(req: NextRequest) {
+ 
+     // Auth route redirect for logged-in users
+     if (isOnAuthRoute && isLoggedIn) {
+-      return NextResponse.redirect(new URL('/events', req.url));
++      // Honour a validated ?redirectTo= (e.g. a staff invitation) instead of always /events.
++      const dest = safeRedirectPath(nextUrl.searchParams.get('redirectTo')) ?? '/events';
++      return NextResponse.redirect(new URL(dest, req.url));
+     }
+ 
+     return NextResponse.next();
+diff --git a/tests/gate-sales-booking.test.ts b/tests/gate-sales-booking.test.ts
+new file mode 100644
+index 0000000..2530860
+--- /dev/null
++++ b/tests/gate-sales-booking.test.ts
+@@ -0,0 +1,52 @@
++// The booking card after the event has started: closed (default) vs "buy at the gate" (organizer opt-in).
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { createElement } from 'react';
++import { renderToStaticMarkup } from 'react-dom/server';
++
++vi.mock('@/actions/order.actions', () => ({ initiateOrder: vi.fn() }));
++vi.mock('@/lib/auth-client', () => ({ useSession: () => ({ data: null, refetch: vi.fn() }) }));
++vi.mock('@/components/auth/auth-modal', () => ({ AuthModal: () => null }));
++
++import { EventTicketBooking } from '@/components/events/clientside/event-ticket-booking';
++
++const NOW = new Date('2026-12-20T20:00:00Z');
++const ticketTypes = [{ id: 't1', name: 'Regular', price: 5000, quantity: 10 }] as never;
++
++const card = (over: Record<string, unknown>) =>
++  renderToStaticMarkup(
++    createElement(EventTicketBooking, {
++      event: { id: 'e1', title: 'Show', isFree: false, slug: 'show', startDateTime: '2026-12-20T18:00:00Z', endDateTime: '2026-12-20T23:00:00Z', ...over },
++      ticketTypes,
++    } as never),
++  );
++
++describe('booking card once the event has started', () => {
++  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(NOW); });
++  afterEach(() => vi.useRealTimers());
++
++  it('default (opt-in off): says online sales have closed, not "ended", and offers no purchase UI', () => {
++    const html = card({});
++    expect(html).toContain('online ticket sales have closed');
++    expect(html).not.toContain('already ended');
++    expect(html).not.toContain('gate');
++  });
++
++  it('opt-in on, event under way: tells visitors tickets are sold at the gate', () => {
++    const html = card({ gateSalesEnabled: true });
++    expect(html).toContain('Tickets at the gate');
++    expect(html).toContain('available to buy at the gate');
++  });
++
++  it('opt-in on but the event has ended: no gate notice, says it ended', () => {
++    const html = card({ gateSalesEnabled: true, endDateTime: '2026-12-20T19:00:00Z' });
++    expect(html).toContain('already ended');
++    expect(html).not.toContain('Tickets at the gate');
++  });
++
++  it('before the start: the normal purchase card, no closed/gate messaging, whatever the opt-in', () => {
++    const html = card({ gateSalesEnabled: true, startDateTime: '2026-12-21T18:00:00Z', endDateTime: '2026-12-21T23:00:00Z' });
++    expect(html).not.toContain('Tickets at the gate');
++    expect(html).not.toContain('online ticket sales have closed');
++    expect(html).toContain('Regular');
++  });
++});
+diff --git a/tests/invite-flow.test.ts b/tests/invite-flow.test.ts
+new file mode 100644
+index 0000000..438a669
+--- /dev/null
++++ b/tests/invite-flow.test.ts
+@@ -0,0 +1,179 @@
++// Unit tests for the staff-invite flow that need no database: the invitation state machine
++// (against a fake client), the auth layer's invite-verified marker, and the staff events list UI.
++import { describe, expect, it, vi } from 'vitest';
++import { createElement } from 'react';
++import { renderToStaticMarkup } from 'react-dom/server';
++import { hashInviteToken, previewInvite, requirePendingInvite, StaffError } from '@/lib/staff/service';
++import { inviteVerifiedEmail, isInviteVerified } from '@/lib/auth-invite-context';
++import { StaffEventsList } from '@/components/dashboard/staff/staff-events-list';
++import type { StaffEventRow } from '@/lib/staff/access';
++
++// These tests never touch a database; keep the real Prisma client (and its native engine) out of them.
++vi.mock('@/lib/prisma', () => ({ prisma: {} }));
++
++const NOW = new Date('2026-12-18T12:00:00Z');
++const FUTURE = new Date(NOW.getTime() + 3_600_000);
++const PAST = new Date(NOW.getTime() - 3_600_000);
++
++/** Just enough of the Prisma client for previewInvite / requirePendingInvite. */
++function fakeDb(row: Record<string, unknown> | null, existingUser = false) {
++  return {
++    organizerStaff: {
++      findUnique: async ({ where }: { where: { inviteTokenHash: string } }) =>
++        row && row.inviteTokenHash === where.inviteTokenHash ? row : null,
++    },
++    user: { findFirst: async () => (existingUser ? { id: 'u1' } : null) },
++  } as never;
++}
++
++const pending = (over: Record<string, unknown> = {}) => ({
++  id: 's1',
++  email: 'ada@example.com',
++  role: 'SCANNER',
++  status: 'PENDING',
++  allEvents: false,
++  inviteTokenHash: hashInviteToken('tok'),
++  inviteExpiresAt: FUTURE,
++  organizer: { name: 'Lagos Live', email: 'org@example.com' },
++  _count: { events: 2 },
++  ...over,
++});
++
++describe('previewInvite (what the landing page may show before sign-in)', () => {
++  it('returns the invite details for a live token', async () => {
++    const p = await previewInvite('tok', fakeDb(pending()), NOW);
++    expect(p).toEqual({
++      state: 'VALID',
++      email: 'ada@example.com',
++      role: 'SCANNER',
++      organizerName: 'Lagos Live',
++      allEvents: false,
++      eventCount: 2,
++      accountExists: false,
++    });
++  });
++
++  it('tells the page to sign in (not sign up) when the invited address already has an account', async () => {
++    const p = await previewInvite('tok', fakeDb(pending(), true), NOW);
++    expect(p.state === 'VALID' && p.accountExists).toBe(true);
++  });
++
++  it('falls back to the organizer email when they have no display name', async () => {
++    const p = await previewInvite('tok', fakeDb(pending({ organizer: { name: '', email: 'org@example.com' } })), NOW);
++    expect(p.state === 'VALID' && p.organizerName).toBe('org@example.com');
++  });
++
++  it('is EXPIRED once past inviteExpiresAt, without exposing the invited address', async () => {
++    const p = await previewInvite('tok', fakeDb(pending({ inviteExpiresAt: PAST })), NOW);
++    expect(p).toEqual({ state: 'EXPIRED', organizerName: 'Lagos Live' });
++  });
++
++  it('is an opaque INVALID for unknown, used, revoked or oversized tokens', async () => {
++    expect(await previewInvite('nope', fakeDb(pending()), NOW)).toEqual({ state: 'INVALID' });
++    expect(await previewInvite('tok', fakeDb(pending({ status: 'ACTIVE' })), NOW)).toEqual({ state: 'INVALID' });
++    expect(await previewInvite('tok', fakeDb(pending({ status: 'REVOKED' })), NOW)).toEqual({ state: 'INVALID' });
++    expect(await previewInvite('', fakeDb(pending()), NOW)).toEqual({ state: 'INVALID' });
++    expect(await previewInvite('x'.repeat(201), fakeDb(pending()), NOW)).toEqual({ state: 'INVALID' });
++  });
++});
++
++describe('requirePendingInvite (proof of mailbox for invited sign-up)', () => {
++  it('returns the invitation row for a live token', async () => {
++    const row = await requirePendingInvite('tok', fakeDb(pending()), NOW);
++    expect(row.email).toBe('ada@example.com');
++  });
++
++  it('rejects unknown/used tokens as NOT_FOUND and expired ones as EXPIRED', async () => {
++    await expect(requirePendingInvite('nope', fakeDb(pending()), NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
++    await expect(requirePendingInvite('tok', fakeDb(pending({ status: 'ACTIVE' })), NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
++    await expect(requirePendingInvite('tok', fakeDb(pending({ inviteExpiresAt: PAST })), NOW)).rejects.toMatchObject({ code: 'EXPIRED' });
++    await expect(requirePendingInvite('tok', fakeDb(pending({ inviteExpiresAt: null })), NOW)).rejects.toBeInstanceOf(StaffError);
++  });
++});
++
++describe('invite-verified marker (auth layer)', () => {
++  it('is off by default, so ordinary sign-ups still need email verification', () => {
++    expect(isInviteVerified('ada@example.com')).toBe(false);
++  });
++
++  it('applies only to the exact validated address, only inside the scope', async () => {
++    await inviteVerifiedEmail.run({ email: 'ada@example.com' }, async () => {
++      expect(isInviteVerified('ada@example.com')).toBe(true);
++      expect(isInviteVerified('  ADA@example.com ')).toBe(true); // email normalisation
++      expect(isInviteVerified('someone-else@example.com')).toBe(false);
++      await Promise.resolve(); // survives awaits within the same request
++      expect(isInviteVerified('ada@example.com')).toBe(true);
++    });
++    expect(isInviteVerified('ada@example.com')).toBe(false); // does not leak after the scope ends
++  });
++
++  it('does not leak between concurrent requests', async () => {
++    const seen: Record<string, boolean> = {};
++    await Promise.all([
++      inviteVerifiedEmail.run({ email: 'a@example.com' }, async () => {
++        await new Promise((r) => setTimeout(r, 10));
++        seen.aSeesB = isInviteVerified('b@example.com');
++        seen.aSeesA = isInviteVerified('a@example.com');
++      }),
++      inviteVerifiedEmail.run({ email: 'b@example.com' }, async () => {
++        seen.bSeesA = isInviteVerified('a@example.com');
++        seen.bSeesB = isInviteVerified('b@example.com');
++      }),
++    ]);
++    expect(seen).toEqual({ aSeesB: false, aSeesA: true, bSeesA: false, bSeesB: true });
++  });
++});
++
++describe('StaffEventsList', () => {
++  const row = (over: Partial<StaffEventRow> = {}): StaffEventRow => ({
++    event: {
++      id: 'ev1',
++      title: 'Owambe Night',
++      slug: 'owambe-night',
++      startDateTime: new Date('2026-12-20T18:00:00Z'),
++      endDateTime: new Date('2026-12-20T23:00:00Z'),
++      publishedStatus: 'PUBLISHED',
++      coverImageUrl: null,
++      venueName: 'Eko Hotel',
++    },
++    organizer: { id: 'org1', name: 'Lagos Live' },
++    staffId: 's1',
++    role: 'SCANNER',
++    permissions: ['VIEW_EVENTS', 'SCAN_TICKETS', 'VIEW_CHECKIN_STATS'],
++    ...over,
++  });
++  const html = (rows: StaffEventRow[]) => renderToStaticMarkup(createElement(StaffEventsList, { rows }));
++
++  it("shows the organizer's event with the organizer's name, venue and role", () => {
++    const out = html([row()]);
++    expect(out).toContain('Owambe Night');
++    expect(out).toContain('Organized by Lagos Live');
++    expect(out).toContain('Eko Hotel');
++    expect(out).toContain('Ticket Scanner');
++  });
++
++  it('a scanner gets the scanner link and nothing that edits the event or prints tickets', () => {
++    const out = html([row()]);
++    expect(out).toContain('/dashboard/scanner/ev1');
++    expect(out).not.toContain('/edit');
++    expect(out).not.toContain('/tickets/generate');
++  });
++
++  it('a manager gets edit (and print only if granted)', () => {
++    const manager = row({ role: 'MANAGER', permissions: ['VIEW_EVENTS', 'MANAGE_EVENTS', 'SCAN_TICKETS'] });
++    const out = html([manager]);
++    expect(out).toContain('/dashboard/events/ev1/edit');
++    expect(out).toContain('/dashboard/scanner/ev1');
++    expect(out).not.toContain('/tickets/generate');
++    expect(html([row({ role: 'MANAGER', permissions: ['VIEW_EVENTS', 'GENERATE_TICKETS'] })])).toContain('/dashboard/events/ev1/tickets/generate');
++  });
++
++  it('only links the public page for published events', () => {
++    expect(html([row()])).toContain('/events/owambe-night');
++    expect(html([row({ event: { ...row().event, publishedStatus: 'DRAFT' } })])).not.toContain('/events/owambe-night');
++  });
++
++  it('shows a helpful empty state', () => {
++    expect(html([])).toContain('No events are assigned to you yet');
++  });
++});
+diff --git a/tests/invite-signup-auth.test.ts b/tests/invite-signup-auth.test.ts
+new file mode 100644
+index 0000000..28032cf
+--- /dev/null
++++ b/tests/invite-signup-auth.test.ts
+@@ -0,0 +1,96 @@
++// Verifies, against the real better-auth engine (in-memory adapter, no database), the auth-layer
++// behaviour that invited sign-up relies on. The options below mirror src/lib/auth.ts: the same
++// requireEmailVerification, the same create hook, and the same "skip if already verified" guard.
++// If a better-auth upgrade changes any of this, this test fails instead of invitees silently
++// receiving a pointless (or missing) verification email.
++import { describe, expect, it, vi } from 'vitest';
++import { betterAuth } from 'better-auth';
++import { memoryAdapter } from 'better-auth/adapters/memory';
++import { inviteVerifiedEmail, isInviteVerified } from '@/lib/auth-invite-context';
++import { safeRedirectPath } from '@/lib/safe-redirect';
++
++function makeAuth() {
++  const sent: { to: string; url: string }[] = [];
++  const db: Record<string, unknown[]> = { user: [], session: [], account: [], verification: [] };
++  const auth = betterAuth({
++    secret: 'test-secret-test-secret-test-secret-1234',
++    baseURL: 'http://localhost:3000',
++    database: memoryAdapter(db),
++    emailAndPassword: { enabled: true, autoSignIn: false, requireEmailVerification: true, minPasswordLength: 6 },
++    emailVerification: {
++      sendOnSignUp: true,
++      sendVerificationEmail: async ({ user, url }) => {
++        if (user.emailVerified) return; // same guard as src/lib/auth.ts
++        const link = new URL(url);
++        const requested = safeRedirectPath(link.searchParams.get('callbackURL'));
++        link.searchParams.set('callbackURL', requested && requested !== '/' ? requested : '/auth/verify');
++        sent.push({ to: user.email, url: String(link) });
++      },
++    },
++    databaseHooks: {
++      user: {
++        create: {
++          before: async (user) => {
++            if (isInviteVerified(user.email)) return { data: { ...user, emailVerified: true } };
++            return { data: user };
++          },
++        },
++      },
++    },
++  });
++  return { auth, sent, db };
++}
++
++describe('invited sign-up (better-auth, in-memory)', () => {
++  it('inside the invite scope: account is verified, NO verification email, and sign-in works at once', async () => {
++    const { auth, sent } = makeAuth();
++    await inviteVerifiedEmail.run({ email: 'ada@example.com' }, () =>
++      auth.api.signUpEmail({ body: { name: 'Ada', email: 'ada@example.com', password: 'secret123' } }),
++    );
++    await new Promise((r) => setTimeout(r, 25)); // verification mail is queued after the transaction
++    expect(sent).toEqual([]);
++
++    const res = await auth.api.signInEmail({ body: { email: 'ada@example.com', password: 'secret123' } });
++    expect(res.user.email).toBe('ada@example.com');
++    expect(res.user.emailVerified).toBe(true);
++    expect(res.token).toBeTruthy();
++  });
++
++  it('WITHOUT the invite scope nothing changed: unverified, a verification email is sent, sign-in is refused', async () => {
++    const { auth, sent } = makeAuth();
++    await auth.api.signUpEmail({ body: { name: 'Bo', email: 'bo@example.com', password: 'secret123' } });
++    await vi.waitFor(() => expect(sent).toHaveLength(1));
++    expect(sent[0].to).toBe('bo@example.com');
++    await expect(auth.api.signInEmail({ body: { email: 'bo@example.com', password: 'secret123' } })).rejects.toMatchObject({
++      body: { code: 'EMAIL_NOT_VERIFIED' },
++    });
++  });
++
++  it('the marker is bound to the validated address: a different email in scope is NOT auto-verified', async () => {
++    const { auth, sent } = makeAuth();
++    await inviteVerifiedEmail.run({ email: 'ada@example.com' }, () =>
++      auth.api.signUpEmail({ body: { name: 'Eve', email: 'eve@example.com', password: 'secret123' } }),
++    );
++    await vi.waitFor(() => expect(sent).toHaveLength(1));
++    await expect(auth.api.signInEmail({ body: { email: 'eve@example.com', password: 'secret123' } })).rejects.toMatchObject({
++      body: { code: 'EMAIL_NOT_VERIFIED' },
++    });
++  });
++
++  it('a normal sign-up that asks to come back to the invitation keeps that destination in the verify link', async () => {
++    const { auth, sent } = makeAuth();
++    await auth.api.signUpEmail({
++      body: { name: 'Cy', email: 'cy@example.com', password: 'secret123', callbackURL: '/staff/accept?token=abc' },
++    });
++    await vi.waitFor(() => expect(sent).toHaveLength(1));
++    expect(new URL(sent[0].url).searchParams.get('callbackURL')).toBe('/staff/accept?token=abc');
++  });
++
++  it('with no (or an unsafe) destination the verify link falls back to /auth/verify', async () => {
++    const { auth, sent } = makeAuth();
++    await auth.api.signUpEmail({ body: { name: 'Di', email: 'di@example.com', password: 'secret123' } });
++    await auth.api.signUpEmail({ body: { name: 'Ed', email: 'ed@example.com', password: 'secret123', callbackURL: '/auth/login' } });
++    await vi.waitFor(() => expect(sent).toHaveLength(2));
++    for (const m of sent) expect(new URL(m.url).searchParams.get('callbackURL')).toBe('/auth/verify');
++  });
++});
+diff --git a/tests/safe-redirect.test.ts b/tests/safe-redirect.test.ts
+new file mode 100644
+index 0000000..3cf8071
+--- /dev/null
++++ b/tests/safe-redirect.test.ts
+@@ -0,0 +1,66 @@
++import { describe, expect, it } from 'vitest';
++import { authUrl, safeRedirectPath } from '@/lib/safe-redirect';
++
++describe('safeRedirectPath', () => {
++  it('accepts same-origin paths, including the staff accept link with its token', () => {
++    expect(safeRedirectPath('/events')).toBe('/events');
++    expect(safeRedirectPath('/dashboard/events?tab=team#top')).toBe('/dashboard/events?tab=team#top');
++    expect(safeRedirectPath('/staff/accept?token=abc-DEF_123')).toBe('/staff/accept?token=abc-DEF_123');
++    expect(safeRedirectPath('  /dashboard  ')).toBe('/dashboard');
++  });
++
++  it('rejects absolute, protocol-relative and scheme URLs (open redirect)', () => {
++    for (const bad of [
++      'https://evil.com',
++      'http://evil.com/x',
++      '//evil.com',
++      '///evil.com',
++      'javascript:alert(1)',
++      'data:text/html,hi',
++      'evil.com',
++      'events',
++    ]) {
++      expect(safeRedirectPath(bad), bad).toBeNull();
++    }
++  });
++
++  it('rejects backslash and control-character tricks', () => {
++    for (const bad of ['/\\evil.com', '/\\/evil.com', '/foo\\bar', '/ok\nhttp://evil.com', '/o\rk', '/\u0000x']) {
++      expect(safeRedirectPath(bad), JSON.stringify(bad)).toBeNull();
++    }
++    // surrounding whitespace is trimmed, not rejected
++    expect(safeRedirectPath('/ok\r\n')).toBe('/ok');
++  });
++
++  it('never redirects back into an auth screen (redirect loop)', () => {
++    for (const bad of ['/auth/login', '/auth/register?x=1', '/auth/verify', '/auth']) {
++      expect(safeRedirectPath(bad), bad).toBeNull();
++    }
++    // but the post-login router is fine
++    expect(safeRedirectPath('/auth-redirect')).toBe('/auth-redirect');
++  });
++
++  it('handles empty, non-string and oversized input', () => {
++    expect(safeRedirectPath(null)).toBeNull();
++    expect(safeRedirectPath(undefined)).toBeNull();
++    expect(safeRedirectPath('')).toBeNull();
++    expect(safeRedirectPath('   ')).toBeNull();
++    expect(safeRedirectPath(42 as unknown as string)).toBeNull();
++    expect(safeRedirectPath('/' + 'a'.repeat(3000))).toBeNull();
++  });
++});
++
++describe('authUrl', () => {
++  it('carries a safe redirect and email through to the auth screen', () => {
++    const url = authUrl('/auth/login', { redirectTo: '/staff/accept?token=t1', email: 'a@b.com' });
++    const u = new URL(url, 'http://x');
++    expect(u.pathname).toBe('/auth/login');
++    expect(u.searchParams.get('redirectTo')).toBe('/staff/accept?token=t1');
++    expect(u.searchParams.get('email')).toBe('a@b.com');
++  });
++
++  it('drops an unsafe redirect instead of forwarding it', () => {
++    expect(authUrl('/auth/register', { redirectTo: 'https://evil.com' })).toBe('/auth/register');
++    expect(authUrl('/auth/login')).toBe('/auth/login');
++  });
++});
+diff --git a/tests/staff-event-edit-policy.test.ts b/tests/staff-event-edit-policy.test.ts
+new file mode 100644
+index 0000000..d37c1d4
+--- /dev/null
++++ b/tests/staff-event-edit-policy.test.ts
+@@ -0,0 +1,73 @@
++import { describe, it, expect } from 'vitest';
++import { hasEventStarted } from '@/lib/event-status';
++import {
++  scheduleChanged,
++  staffEventStatus,
++  staffTicketChangeDecision,
++  PRICING_LOCKED_MESSAGE,
++} from '@/lib/staff/event-edit-policy';
++
++const T = new Date('2026-12-20T18:00:00.000Z');
++const END = new Date('2026-12-20T23:00:00.000Z');
++
++describe('hasEventStarted', () => {
++  it('is false before, true at and after the start', () => {
++    expect(hasEventStarted({ startDateTime: T }, new Date(T.getTime() - 1))).toBe(false);
++    expect(hasEventStarted({ startDateTime: T }, T)).toBe(true);
++    expect(hasEventStarted({ startDateTime: T.toISOString() }, new Date(T.getTime() + 1))).toBe(true);
++  });
++});
++
++describe('scheduleChanged', () => {
++  const existing = { startDateTime: new Date('2026-12-20T18:00:30.000Z'), endDateTime: END };
++  it('ignores seconds/milliseconds and string vs Date', () => {
++    expect(scheduleChanged(existing, { startDateTime: T, endDateTime: END.toISOString() })).toBe(false);
++  });
++  it('treats an omitted field as unchanged', () => {
++    expect(scheduleChanged(existing, {})).toBe(false);
++    expect(scheduleChanged(existing, { startDateTime: undefined, endDateTime: undefined })).toBe(false);
++  });
++  it('detects a start or end moved by a minute or more', () => {
++    expect(scheduleChanged(existing, { startDateTime: new Date(T.getTime() + 60_000) })).toBe(true);
++    expect(scheduleChanged(existing, { endDateTime: new Date(END.getTime() - 3_600_000) })).toBe(true);
++  });
++  it('treats an unparseable submitted value as a change (never silently equal)', () => {
++    expect(scheduleChanged(existing, { startDateTime: 'not a date' })).toBe(true);
++  });
++});
++
++describe('staffEventStatus', () => {
++  it('keeps a published event published for a small edit', () => {
++    expect(staffEventStatus({ existing: 'PUBLISHED', requested: 'PUBLISHED', scheduleChanged: false })).toBe('PUBLISHED');
++    expect(staffEventStatus({ existing: 'PUBLISHED', requested: undefined, scheduleChanged: false })).toBe('PUBLISHED');
++  });
++  it('sends a published event back to review when the schedule changes', () => {
++    expect(staffEventStatus({ existing: 'PUBLISHED', requested: 'PUBLISHED', scheduleChanged: true })).toBe('PENDING_REVIEW');
++  });
++  it('never publishes something that was not already published', () => {
++    expect(staffEventStatus({ existing: 'DRAFT', requested: 'PUBLISHED', scheduleChanged: false })).toBe('PENDING_REVIEW');
++    expect(staffEventStatus({ existing: 'PENDING_REVIEW', requested: 'PUBLISHED', scheduleChanged: false })).toBe('PENDING_REVIEW');
++    expect(staffEventStatus({ existing: 'REJECTED', requested: 'PUBLISHED', scheduleChanged: false })).toBe('PENDING_REVIEW');
++  });
++  it('honours an explicit draft request', () => {
++    expect(staffEventStatus({ existing: 'PUBLISHED', requested: 'DRAFT', scheduleChanged: false })).toBe('DRAFT');
++  });
++});
++
++describe('staffTicketChangeDecision', () => {
++  it('lets staff edit name/quantity any time without review', () => {
++    for (const started of [false, true]) {
++      expect(staffTicketChangeDecision(started, { kind: 'update', priceChanged: false })).toEqual({ allowed: true, needsReview: false });
++    }
++  });
++  it('before the start: price change, create and delete are allowed but need review', () => {
++    expect(staffTicketChangeDecision(false, { kind: 'update', priceChanged: true })).toEqual({ allowed: true, needsReview: true });
++    expect(staffTicketChangeDecision(false, { kind: 'create' })).toEqual({ allowed: true, needsReview: true });
++    expect(staffTicketChangeDecision(false, { kind: 'delete' })).toEqual({ allowed: true, needsReview: true });
++  });
++  it('after the start: price change, create and delete are refused', () => {
++    for (const c of [{ kind: 'update', priceChanged: true }, { kind: 'create' }, { kind: 'delete' }] as const) {
++      expect(staffTicketChangeDecision(true, c)).toEqual({ allowed: false, message: PRICING_LOCKED_MESSAGE });
++    }
++  });
++});
+diff --git a/tests/staff-ticket-actions.test.ts b/tests/staff-ticket-actions.test.ts
+new file mode 100644
+index 0000000..1bff0e0
+--- /dev/null
++++ b/tests/staff-ticket-actions.test.ts
+@@ -0,0 +1,126 @@
++// Server-side enforcement for a team member (staff Manager) changing ticket types:
++// allowed before the event starts (price changes send a live event back to review),
++// locked once it has started, and never available to someone with no access.
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++
++const state = vi.hoisted(() => ({
++  session: null as null | { user: { id: string; role: string; subRole: string } },
++  access: null as null | Record<string, unknown>,
++  event: null as null | Record<string, unknown>,
++  ticketType: null as null | Record<string, unknown>,
++  calls: [] as string[],
++  reviewRows: 1,
++}));
++
++vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
++vi.mock('next/cache', () => ({ revalidatePath: () => {} }));
++vi.mock('@/lib/auth', () => ({ auth: { api: { getSession: async () => state.session } } }));
++vi.mock('@/lib/staff/access', () => ({
++  resolveEventAccess: async () => state.access,
++  can: (a: { permissions: Set<string> } | null, p: string) => !!a && a.permissions.has(p),
++  isOwnerOrAdmin: () => false,
++}));
++vi.mock('@/actions/notification.actions', () => ({
++  createEventNotification: async (_id: string, kind: string) => { state.calls.push(`notify:${kind}`); },
++}));
++vi.mock('@/lib/prisma', () => ({
++  prisma: {
++    event: {
++      findUnique: async () => state.event,
++      updateMany: async () => { state.calls.push('event.updateMany'); return { count: state.reviewRows }; },
++    },
++    ticketType: {
++      findUnique: async () => state.ticketType,
++      create: async ({ data }: { data: Record<string, unknown> }) => { state.calls.push('ticketType.create'); return { id: 'new', ...data }; },
++      update: async ({ data }: { data: Record<string, unknown> }) => { state.calls.push('ticketType.update'); return { id: 'tt1', ...data }; },
++      delete: async () => { state.calls.push('ticketType.delete'); return {}; },
++    },
++  },
++}));
++
++import { createTicketType, updateTicketType, deleteTicketType } from '@/actions/ticket.actions';
++
++const FUTURE = new Date(Date.now() + 86_400_000);
++const PAST = new Date(Date.now() - 3_600_000);
++const base = { name: 'Regular', price: 5000, quantity: 10, eventId: 'e1' };
++
++function setup(opts: { started: boolean; staff?: boolean; sold?: number }) {
++  const event = { id: 'e1', userId: 'org1', startDateTime: opts.started ? PAST : FUTURE, endDateTime: opts.started ? FUTURE : new Date(FUTURE.getTime() + 3_600_000), publishedStatus: 'PUBLISHED' };
++  state.event = event;
++  state.ticketType = { id: 'tt1', eventId: 'e1', price: 5000, quantity: 10, event, tickets: Array.from({ length: opts.sold ?? 0 }) };
++  state.session = { user: { id: 'mgr1', role: 'USER', subRole: 'ORDINARY' } };
++  state.access = opts.staff === false ? null : { eventId: 'e1', organizerId: 'org1', via: 'STAFF', staffId: 's1', permissions: new Set(['MANAGE_EVENTS', 'VIEW_EVENTS']) };
++  state.calls = [];
++  state.reviewRows = 1;
++}
++
++beforeEach(() => setup({ started: false }));
++
++describe('a manager changing ticket types BEFORE the event starts', () => {
++  it('may change a price, and the live event is sent back to review', async () => {
++    const r = await updateTicketType({ ...base, id: 'tt1', price: 6500 });
++    expect(r.success).toBe(true);
++    expect(r.sentForReview).toBe(true);
++    expect(state.calls).toEqual(['ticketType.update', 'event.updateMany', 'notify:EVENT_SUBMITTED']);
++  });
++  it('may change only name/quantity without any review', async () => {
++    const r = await updateTicketType({ ...base, id: 'tt1', name: 'Regular+', quantity: 40 });
++    expect(r.success).toBe(true);
++    expect(r.sentForReview).toBe(false);
++    expect(state.calls).toEqual(['ticketType.update']);
++  });
++  it('may add and remove ticket types (each sends the event to review)', async () => {
++    const c = await createTicketType({ ...base, name: 'VIP', price: 20000 });
++    expect(c.success).toBe(true);
++    expect(c.sentForReview).toBe(true);
++    const d = await deleteTicketType('tt1');
++    expect(d.success).toBe(true);
++    expect(d.sentForReview).toBe(true);
++  });
++  it('does not claim a review when the event was not live (nothing to take down)', async () => {
++    state.reviewRows = 0;
++    const r = await updateTicketType({ ...base, id: 'tt1', price: 6500 });
++    expect(r.success).toBe(true);
++    expect(r.sentForReview).toBe(false);
++    expect(state.calls).not.toContain('notify:EVENT_SUBMITTED');
++  });
++});
++
++describe('a manager changing ticket types AFTER the event has started', () => {
++  beforeEach(() => setup({ started: true }));
++
++  it('cannot change a price, and nothing is written', async () => {
++    const r = await updateTicketType({ ...base, id: 'tt1', price: 1 });
++    expect(r.success).toBe(false);
++    expect(r.message).toMatch(/started/i);
++    expect(state.calls).toEqual([]);
++  });
++  it('cannot add or remove ticket types, and nothing is written', async () => {
++    const c = await createTicketType({ ...base, name: 'Cheap', price: 1 });
++    const d = await deleteTicketType('tt1');
++    expect(c.success).toBe(false);
++    expect(d.success).toBe(false);
++    expect(state.calls).toEqual([]);
++  });
++  it('can still adjust name and quantity (price unchanged), with no review', async () => {
++    const r = await updateTicketType({ ...base, id: 'tt1', name: 'Regular (late)', quantity: 99 });
++    expect(r.success).toBe(true);
++    expect(r.sentForReview).toBe(false);
++    expect(state.calls).toEqual(['ticketType.update']);
++  });
++});
++
++describe('someone with no access to the event', () => {
++  beforeEach(() => setup({ started: false, staff: false }));
++  it('is refused for create, update and delete', async () => {
++    expect((await createTicketType({ ...base })).success).toBe(false);
++    expect((await updateTicketType({ ...base, id: 'tt1', price: 1 })).success).toBe(false);
++    expect((await deleteTicketType('tt1')).success).toBe(false);
++    expect(state.calls).toEqual([]);
++  });
++  it('is refused when only a lesser permission is held (no MANAGE_EVENTS)', async () => {
++    state.access = { eventId: 'e1', organizerId: 'org1', via: 'STAFF', staffId: 's1', permissions: new Set(['SCAN_TICKETS']) };
++    expect((await updateTicketType({ ...base, id: 'tt1', price: 1 })).success).toBe(false);
++    expect(state.calls).toEqual([]);
++  });
++});
+diff --git a/tests/staff-update-event.test.ts b/tests/staff-update-event.test.ts
+new file mode 100644
+index 0000000..ed2fbe7
+--- /dev/null
++++ b/tests/staff-update-event.test.ts
+@@ -0,0 +1,141 @@
++// updateEvent for a team member (staff Manager): small edits keep a live event live, a date change sends
++// it back to review, and once the event has started the date cannot be changed at all.
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++
++const state = vi.hoisted(() => ({
++  session: null as null | { user: { id: string; role: string; subRole: string } },
++  access: null as null | Record<string, unknown>,
++  existing: null as null | Record<string, unknown>,
++  hasProfile: true,
++  updates: [] as Record<string, unknown>[],
++  notified: [] as string[],
++}));
++
++vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
++vi.mock('next/cache', () => ({ revalidatePath: () => {} }));
++vi.mock('@/lib/auth', () => ({ auth: { api: { getSession: async () => state.session } } }));
++vi.mock('@/lib/share-image-server', () => ({
++  validateAndMeasureShareImage: async () => ({}),
++  validateAndMeasureMobileImage: async () => ({}),
++  ShareImageError: class extends Error {},
++}));
++vi.mock('@/lib/staff/access', () => ({
++  resolveEventAccess: async () => state.access,
++  can: (a: { permissions: Set<string> } | null, p: string) => !!a && a.permissions.has(p),
++}));
++vi.mock('@/actions/notification.actions', () => ({
++  createEventNotification: async (_id: string, kind: string) => { state.notified.push(kind); },
++}));
++vi.mock('@/lib/prisma', () => ({
++  prisma: {
++    organizerProfile: { findUnique: async () => (state.hasProfile ? { id: 'p1' } : null) },
++    event: {
++      findUnique: async () => state.existing,
++      update: async ({ data }: { data: Record<string, unknown> }) => { state.updates.push(data); return { id: 'e1', slug: 'show', ...data }; },
++    },
++  },
++}));
++
++import { updateEvent } from '@/actions/event.actions';
++
++const H = 3_600_000;
++const NOW = Date.now();
++
++function setup(opts: { started: boolean; status?: string; actor?: 'manager' | 'organizer-also-staff' | 'stranger' | 'owner' }) {
++  const start = new Date(NOW + (opts.started ? -H : 24 * H));
++  const end = new Date(NOW + (opts.started ? 3 * H : 27 * H));
++  state.existing = { id: 'e1', userId: 'org1', title: 'Show', slug: 'show', tags: [], publishedStatus: opts.status ?? 'PUBLISHED', startDateTime: start, endDateTime: end };
++  const actor = opts.actor ?? 'manager';
++  state.session = { user: { id: actor === 'owner' ? 'org1' : 'u2', role: 'USER', subRole: actor === 'organizer-also-staff' || actor === 'owner' ? 'ORGANIZER' : 'ORDINARY' } };
++  state.access = actor === 'stranger' ? null : actor === 'owner' ? null : { eventId: 'e1', organizerId: 'org1', via: 'STAFF', staffId: 's1', permissions: new Set(['MANAGE_EVENTS', 'VIEW_EVENTS']) };
++  state.hasProfile = true;
++  state.updates = [];
++  state.notified = [];
++  return { start, end };
++}
++
++const payload = (start: Date, end: Date, over: Record<string, unknown> = {}) => ({
++  id: 'e1', title: 'Show', description: 'edited', tagIds: [], venueId: 'v1', eventType: 'STANDARD', isFree: false,
++  startDateTime: start, endDateTime: end, publishedStatus: 'PUBLISHED', ...over,
++});
++
++describe('manager edits BEFORE the event starts', () => {
++  it('a description-only save keeps the event PUBLISHED and does not re-submit it for review', async () => {
++    const { start, end } = setup({ started: false });
++    const r = await updateEvent(payload(start, end));
++    expect(r.success).toBe(true);
++    expect(state.updates[0].publishedStatus).toBe('PUBLISHED');
++    expect(state.notified).toEqual([]);
++  });
++  it('moving the date sends it back to review', async () => {
++    const { start, end } = setup({ started: false });
++    const r = await updateEvent(payload(new Date(start.getTime() + H), new Date(end.getTime() + H)));
++    expect(r.success).toBe(true);
++    expect(state.updates[0].publishedStatus).toBe('PENDING_REVIEW');
++    expect(state.notified).toEqual(['EVENT_SUBMITTED']);
++  });
++  it('a save of something that was not published never publishes it', async () => {
++    const { start, end } = setup({ started: false, status: 'DRAFT' });
++    await updateEvent(payload(start, end));
++    expect(state.updates[0].publishedStatus).toBe('PENDING_REVIEW');
++  });
++  it('an explicit draft request is honoured', async () => {
++    const { start, end } = setup({ started: false });
++    await updateEvent(payload(start, end, { publishedStatus: 'DRAFT' }));
++    expect(state.updates[0].publishedStatus).toBe('DRAFT');
++  });
++});
++
++describe('manager edits AFTER the event has started', () => {
++  it('cannot move the date or time, and nothing is written', async () => {
++    const { start, end } = setup({ started: true });
++    const moved = await updateEvent(payload(start, new Date(end.getTime() + 5 * H)));
++    const movedStart = await updateEvent(payload(new Date(start.getTime() + H), end));
++    expect(moved.success).toBe(false);
++    expect(movedStart.success).toBe(false);
++    expect(moved.message).toMatch(/started/i);
++    expect(state.updates).toEqual([]);
++  });
++  it('can still make a small edit, and the live event stays PUBLISHED', async () => {
++    const { start, end } = setup({ started: true });
++    const r = await updateEvent(payload(start, end));
++    expect(r.success).toBe(true);
++    expect(state.updates[0].publishedStatus).toBe('PUBLISHED');
++  });
++});
++
++describe('who may use the staff path', () => {
++  it('a stranger with no membership is refused', async () => {
++    const { start, end } = setup({ started: false, actor: 'stranger' });
++    const r = await updateEvent(payload(start, end));
++    expect(r.success).toBe(false);
++    expect(state.updates).toEqual([]);
++  });
++  it('an organizer in their own right can still manage ANOTHER organizer\'s event as a team member', async () => {
++    const { start, end } = setup({ started: false, actor: 'organizer-also-staff' });
++    const r = await updateEvent(payload(start, end));
++    expect(r.success).toBe(true);
++    expect(state.updates[0].publishedStatus).toBe('PUBLISHED');
++  });
++  it('...but is still bound by the lock after the start', async () => {
++    const { start, end } = setup({ started: true, actor: 'organizer-also-staff' });
++    const r = await updateEvent(payload(new Date(start.getTime() + H), end));
++    expect(r.success).toBe(false);
++  });
++  it('an organizer with no membership on someone else\'s event is refused', async () => {
++    const { start, end } = setup({ started: false, actor: 'organizer-also-staff' });
++    state.access = null;
++    const r = await updateEvent(payload(start, end));
++    expect(r.success).toBe(false);
++    expect(state.updates).toEqual([]);
++  });
++});
++
++describe('the owner is unchanged', () => {
++  it('the organizer\'s own edit still goes to review, and may change dates after the start', async () => {
++    const { start, end } = setup({ started: true, actor: 'owner' });
++    const r = await updateEvent(payload(new Date(start.getTime() - H), end));
++    expect(r.success).toBe(true);
++    expect(state.updates[0].publishedStatus).toBe('PENDING_REVIEW');
++  });
++});
+diff --git a/tests/staff-visibility.integration.test.ts b/tests/staff-visibility.integration.test.ts
+new file mode 100644
+index 0000000..80ad18b
+--- /dev/null
++++ b/tests/staff-visibility.integration.test.ts
+@@ -0,0 +1,137 @@
++// Postgres integration tests (run with TEST_DATABASE_URL, like the rest of *.integration.test.ts).
++// Covers what an invited team member can SEE after accepting: the organizer's events, scoped by
++// membership, and the invitation preview used by the landing page.
++import { beforeEach, describe, expect, it } from 'vitest';
++import { prisma } from '@/lib/prisma';
++import { makeEvent, makeOrganizer, makeUser, resetDb, resetVenueCache } from './helpers/db';
++import { acceptInvite, inviteStaff, previewInvite, revokeStaff, requirePendingInvite } from '@/lib/staff/service';
++import { getStaffSummary, listStaffEvents } from '@/lib/staff/access';
++
++let org: Awaited<ReturnType<typeof makeOrganizer>>;
++let other: Awaited<ReturnType<typeof makeOrganizer>>;
++let ev1: Awaited<ReturnType<typeof makeEvent>>;
++let ev2: Awaited<ReturnType<typeof makeEvent>>;
++let otherEv: Awaited<ReturnType<typeof makeEvent>>;
++const A = (u: { id: string }) => ({ id: u.id, role: 'USER' });
++
++beforeEach(async () => {
++  await resetDb();
++  resetVenueCache();
++  org = await makeOrganizer('Org');
++  other = await makeOrganizer('Other');
++  ev1 = await makeEvent(org, { title: 'First' });
++  ev2 = await makeEvent(org, { title: 'Second' });
++  otherEv = await makeEvent(other, { title: 'Not yours' });
++});
++
++async function join(role: 'MANAGER' | 'SCANNER', opts: { allEvents?: boolean; eventIds?: string[] } = {}) {
++  const person = await makeUser({ email: `p${Math.random().toString(36).slice(2, 8)}@x.test` });
++  const { token, staff } = await inviteStaff(A(org), {
++    organizerId: org.id,
++    email: person.email,
++    role,
++    allEvents: opts.allEvents ?? true,
++    eventIds: opts.eventIds,
++  });
++  await acceptInvite(person, token);
++  return { person, staffId: staff.id };
++}
++
++describe("a team member sees the organizer's events (the reported bug)", () => {
++  it('an ORDINARY user who accepts an all-events invite sees every event of THAT organizer only', async () => {
++    const { person } = await join('MANAGER', { allEvents: true });
++    const stored = await prisma.user.findUniqueOrThrow({ where: { id: person.id } });
++    expect([stored.role, stored.subRole]).toEqual(['USER', 'ORDINARY']); // membership never promotes them
++    const rows = await listStaffEvents(person.id);
++    expect(rows.map((r) => r.event.id).sort()).toEqual([ev1.event.id, ev2.event.id].sort());
++    expect(rows.every((r) => r.organizer.id === org.id)).toBe(true);
++    expect(rows.map((r) => r.event.id)).not.toContain(otherEv.event.id);
++  });
++
++  it('a per-event invite shows only the assigned events, with the role and permissions that apply', async () => {
++    const { person } = await join('SCANNER', { allEvents: false, eventIds: [ev1.event.id] });
++    const rows = await listStaffEvents(person.id);
++    expect(rows).toHaveLength(1);
++    expect(rows[0].event.id).toBe(ev1.event.id);
++    expect(rows[0].role).toBe('SCANNER');
++    expect(rows[0].permissions).toContain('SCAN_TICKETS');
++    expect(rows[0].permissions).not.toContain('MANAGE_EVENTS');
++  });
++
++  it('all-events membership also covers events the organizer creates later', async () => {
++    const { person } = await join('SCANNER', { allEvents: true });
++    const later = await makeEvent(org, { title: 'Added afterwards' });
++    expect((await listStaffEvents(person.id)).map((r) => r.event.id)).toContain(later.event.id);
++  });
++
++  it('shows nothing before accepting, and nothing again after revoking', async () => {
++    const person = await makeUser({ email: 'later@x.test' });
++    const { token, staff } = await inviteStaff(A(org), { organizerId: org.id, email: person.email, role: 'MANAGER', allEvents: true });
++    expect(await listStaffEvents(person.id)).toEqual([]); // PENDING grants nothing
++    await acceptInvite(person, token);
++    expect(await listStaffEvents(person.id)).toHaveLength(2);
++    await revokeStaff(A(org), staff.id);
++    expect(await listStaffEvents(person.id)).toEqual([]); // immediate
++  });
++
++  it('works across several organizers, each scoped to its own assignment', async () => {
++    const person = await makeUser({ email: 'multi@x.test' });
++    const t1 = await inviteStaff(A(org), { organizerId: org.id, email: person.email, role: 'SCANNER', allEvents: false, eventIds: [ev2.event.id] });
++    const t2 = await inviteStaff(A(other), { organizerId: other.id, email: person.email, role: 'MANAGER', allEvents: true });
++    await acceptInvite(person, t1.token);
++    await acceptInvite(person, t2.token);
++    const rows = await listStaffEvents(person.id);
++    expect(rows.map((r) => r.event.id).sort()).toEqual([ev2.event.id, otherEv.event.id].sort());
++    expect(rows.find((r) => r.event.id === ev2.event.id)?.role).toBe('SCANNER');
++    expect(rows.find((r) => r.event.id === otherEv.event.id)?.role).toBe('MANAGER');
++  });
++
++  it('a user with no memberships sees no staff events', async () => {
++    const nobody = await makeUser();
++    expect(await listStaffEvents(nobody.id)).toEqual([]);
++    expect((await getStaffSummary(nobody.id)).teams).toEqual([]);
++  });
++});
++
++describe('getStaffSummary (drives the sidebar)', () => {
++  it('reports teams and what the memberships allow', async () => {
++    const { person: scanner } = await join('SCANNER');
++    const s = await getStaffSummary(scanner.id);
++    expect(s.teams).toEqual([{ organizerId: org.id, organizerName: 'Org', role: 'SCANNER' }]);
++    expect(s.can).toEqual({ scan: true, generate: false, manage: false });
++
++    const { person: manager } = await join('MANAGER');
++    const m = await getStaffSummary(manager.id);
++    expect(m.can.scan).toBe(true);
++    expect(m.can.manage).toBe(true);
++  });
++});
++
++describe('invitation preview + sign-up proof (the landing page)', () => {
++  it('previews a live invite and says whether the address already has an account', async () => {
++    const { token } = await inviteStaff(A(org), { organizerId: org.id, email: 'newcomer@x.test', role: 'SCANNER', allEvents: false, eventIds: [ev1.event.id] });
++    const fresh = await previewInvite(token);
++    expect(fresh).toMatchObject({ state: 'VALID', email: 'newcomer@x.test', role: 'SCANNER', organizerName: 'Org', allEvents: false, eventCount: 1, accountExists: false });
++
++    await makeUser({ email: 'Newcomer@X.test' }); // case-insensitive match
++    const after = await previewInvite(token);
++    expect(after).toMatchObject({ state: 'VALID', accountExists: true });
++  });
++
++  it('is INVALID once accepted (token is cleared), and EXPIRED past the deadline', async () => {
++    const person = await makeUser({ email: 'once@x.test' });
++    const { token } = await inviteStaff(A(org), { organizerId: org.id, email: person.email, role: 'SCANNER', allEvents: true });
++    await acceptInvite(person, token);
++    expect(await previewInvite(token)).toEqual({ state: 'INVALID' });
++
++    const { token: t2 } = await inviteStaff(A(org), { organizerId: org.id, email: 'old@x.test', role: 'SCANNER', allEvents: true });
++    expect(await previewInvite(t2, prisma, new Date(Date.now() + 8 * 24 * 3600_000))).toEqual({ state: 'EXPIRED', organizerName: 'Org' });
++  });
++
++  it('requirePendingInvite only returns live invitations (used by invited sign-up)', async () => {
++    const { token } = await inviteStaff(A(org), { organizerId: org.id, email: 'proof@x.test', role: 'SCANNER', allEvents: true });
++    expect((await requirePendingInvite(token)).email).toBe('proof@x.test');
++    await expect(requirePendingInvite('not-a-token')).rejects.toMatchObject({ code: 'NOT_FOUND' });
++    await expect(requirePendingInvite(token, prisma, new Date(Date.now() + 8 * 24 * 3600_000))).rejects.toMatchObject({ code: 'EXPIRED' });
++  });
++});

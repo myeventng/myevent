@@ -76,6 +76,8 @@ interface EventTicketsProps {
   onNext: () => void;
   onPrevious: () => void;
   isEditMode?: boolean;
+  /** Team member editing after the event started: prices and the set of ticket types cannot change. */
+  lockPricing?: boolean;
 }
 
 export function EventTickets({
@@ -85,6 +87,7 @@ export function EventTickets({
   onNext,
   onPrevious,
   isEditMode = false,
+  lockPricing = false,
 }: EventTicketsProps) {
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [isEditMode_Dialog, setIsEditMode_Dialog] = useState(false);
@@ -346,6 +349,13 @@ export function EventTickets({
         </p>
       </div>
 
+      {lockPricing && (
+        <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
+          This event has started. Ticket prices are locked, and ticket types cannot be added or removed &mdash; only the
+          event owner can do that. You can still change names and quantities.
+        </p>
+      )}
+
       {/* Ticket types list */}
       <div className="space-y-4">
         {ticketTypes.length === 0 ? (
@@ -441,9 +451,9 @@ export function EventTickets({
                     <Button
                       variant="destructive"
                       size="sm"
-                      disabled={!canDelete}
+                      disabled={!canDelete || lockPricing}
                       onClick={() => {
-                        if (canDelete) {
+                        if (canDelete && !lockPricing) {
                           setDeleteIndex(index);
                           setIsDeleteDialogOpen(true);
                         } else {
@@ -469,6 +479,7 @@ export function EventTickets({
             setIsDialogOpen(true);
           }}
           className="mt-4"
+          disabled={lockPricing}
         >
           <Plus className="h-4 w-4 mr-1" />
           Add Ticket Type
@@ -549,13 +560,15 @@ export function EventTickets({
                         step="0.01"
                         placeholder="e.g., 1000"
                         {...field}
-                        disabled={formData.isFree}
+                        disabled={formData.isFree || (lockPricing && isEditMode_Dialog)}
                       />
                     </FormControl>
                     <FormDescription>
                       {formData.isFree
                         ? 'This is a free event, so the price is set to 0.'
-                        : isEditMode_Dialog &&
+                        : lockPricing
+                          ? 'Prices are locked now that the event has started.'
+                          : isEditMode_Dialog &&
                             editIndex !== null &&
                             ticketTypes[editIndex]?.soldCount > 0
                           ? 'Price changes will only affect new ticket purchases.'

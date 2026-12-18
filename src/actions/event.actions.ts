@@ -5,6 +5,8 @@ import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { validateAndMeasureShareImage, validateAndMeasureMobileImage, ShareImageError } from "@/lib/share-image-server";
 import { resolveEventAccess, can } from "@/lib/staff/access";
+import { hasEventStarted } from "@/lib/event-status";
+import { scheduleChanged, staffEventStatus, SCHEDULE_LOCKED_MESSAGE } from "@/lib/staff/event-edit-policy";
 import { auth } from "@/lib/auth";
 import { headers } from "next/headers";
 import {
@@ -320,7 +322,9 @@ export async function createEvent(data: any): Promise<ActionResponse<any>> {
 // Type-specific updates (voting contests, invite-only) are handled by specialized actions
 export async function updateEvent(data: any): Promise<ActionResponse<any>> {
   // Organizer-scoped staff (Manager with MANAGE_EVENTS on this event) may edit event details.
-  // They can never change ownership, and anything they submit goes to review like an organizer's edit.
+  // They can never change ownership. A manager's small edits keep a live event live; a date change
+  // (or a price change, in ticket.actions) sends it back to review, and none of that is possible once
+  // the event has started.
   let staffEditing = false;
   let permissionCheck = await validateUserPermission();
   if (!permissionCheck.success) {
@@ -356,12 +360,32 @@ export async function updateEvent(data: any): Promise<ActionResponse<any>> {
     }
 
     if (!isAdmin && existingEvent.userId !== userId) {
-      return {
-        success: false,
-        message: "You can only update events that you created",
-      };
+      // Someone who is an organizer in their own right can still be a team member on another
+      // organizer's event; the DB-backed access check decides, never anything the client sent.
+      const session = await auth.api.getSession({ headers: await headers() });
+      const access = session
+        ? await resolveEventAccess({ id: session.user.id, role: session.user.role as string }, data.id)
+        : null;
+      if (access?.via === "STAFF" && can(access, "MANAGE_EVENTS") && access.organizerId === existingEvent.userId) {
+        staffEditing = true;
+      } else {
+        return {
+          success: false,
+          message: "You can only update events that you created",
+        };
+      }
     }
     void staffEditing; // ownership is never taken from client input; `userId` above is the resolved organizer
+
+    // Team members may not move the date/time once the event has started (checked here, not just in the
+    // form). Before the start a schedule change is allowed but sends the event back to review (below).
+    const scheduleMoved = scheduleChanged(existingEvent, {
+      startDateTime: data.startDateTime,
+      endDateTime: data.endDateTime,
+    });
+    if (staffEditing && scheduleMoved && hasEventStarted(existingEvent)) {
+      return { success: false, message: SCHEDULE_LOCKED_MESSAGE };
+    }
 
     // Share image: undefined = leave as is, null/"" = remove, string = replace (validated server-side).
     let shareData: { shareImageUrl: string | null; shareImageWidth: number | null; shareImageHeight: number | null } | undefined;
@@ -400,6 +424,14 @@ export async function updateEvent(data: any): Promise<ActionResponse<any>> {
     let publishedStatus: PublishedStatus;
     if (isAdmin) {
       publishedStatus = data.publishedStatus || "PUBLISHED";
+    } else if (staffEditing) {
+      // A manager's small edits (description, images, ...) keep a live event live; only a date/time
+      // change (or a price change, handled in ticket.actions) sends it back for review.
+      publishedStatus = staffEventStatus({
+        existing: existingEvent.publishedStatus,
+        requested: data.publishedStatus,
+        scheduleChanged: scheduleMoved,
+      }) as PublishedStatus;
     } else {
       publishedStatus =
         data.publishedStatus === "DRAFT" ? "DRAFT" : "PENDING_REVIEW";

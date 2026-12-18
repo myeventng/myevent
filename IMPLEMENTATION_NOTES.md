@@ -193,3 +193,23 @@ Migration `20261118120000_scanner_default_inbuilt` first pins every existing eve
 6. **Team members stay ORDINARY** (`User.role`/`subRole` never change, by design — authority comes only from `OrganizerStaff`). The UI no longer keys off `subRole` for them: the sidebar shows *Team Events* (+ *Scanner* / *Physical Tickets* when a membership allows it), the dashboard home shows a *Your teams* card, and `/dashboard/events` lists the events they were assigned (`listStaffEvents`, no sales/buyer data). Managers with `MANAGE_EVENTS` can open the edit page; order/buyer/rating data is stripped from what is sent to them.
 
 Known limitation: a person who registered earlier but never verified their email still goes through "Resend verification" once; the link they receive returns them to the invitation.
+
+
+## Gate sales notice and team-member edit rules
+
+**Deploy:** one new column, so run `npx prisma migrate deploy` (migration `20261218120000_event_gate_sales`, adds `Event.gateSalesEnabled BOOLEAN NOT NULL DEFAULT false`). `npm run dev`/`build` already run `prisma generate`. Existing events are unaffected (default off).
+
+**"Buy tickets at the gate" (organizer opt-in, per event, default off)**
+- Online sales still close the moment the event starts (`initiateOrder`, unchanged rule; its message now says so instead of "past events").
+- Owner/admin toggle: *Scanner & gate settings* page (`/dashboard/events/:id/scanner-settings`), ticketed events only, audit-logged (`EVENT_GATE_SALES`).
+- When ON, from the start until the end the event page shows "Tickets at the gate" instead of "online ticket sales have closed", including when online stock is sold out (the "Sold Out" card is suppressed then). After the end it says the event ended. It is display only: to actually sell at the door, generate physical tickets (allowed until the event ends).
+- The booking card no longer says "This event has already ended" during a live show.
+
+**Team members (staff Managers with MANAGE_EVENTS)** - rules live in `src/lib/staff/event-edit-policy.ts` and are enforced server-side:
+- Small edits (description, images, venue text...) on a PUBLISHED event keep it PUBLISHED.
+- Changing the date/time, or a ticket price, or adding/removing a ticket type, sends a live event back to PENDING_REVIEW (it leaves the public site until an admin approves it).
+- Once the event has started: date/time, prices and the set of ticket types are locked for staff. Name and quantity can still be changed. The edit form shows the fields as locked.
+- Organizers (owners) and admins are not affected by any of this; an owner's own edits still go to review as before.
+- Fixes found on the way: ticket-type actions previously rejected team members outright, so a manager's price edits were silently dropped while the form said "updated successfully". They are now allowed under the rules above, and the form reports any ticket change that was refused. A user who is an organizer in their own right but also a team member on someone else's event can now edit it as a team member.
+
+Not verified: DB-backed integration tests and a browser run (no database or browser in the build sandbox). The unit tests mock the database and auth.

@@ -12,6 +12,9 @@ import { aggregateOrderFinancials, resolveCommission, bpsToPercent } from "@/lib
 import { validateScan, getScannerMode } from "@/lib/scanner/validate";
 import { signScanSession, channelAllowed } from "@/lib/scanner/session";
 import { can, isOwnerOrAdmin, resolveEventAccess } from "@/lib/staff/access";
+import { hasEventStarted } from "@/lib/event-status";
+import { staffTicketChangeDecision } from "@/lib/staff/event-edit-policy";
+import { createEventNotification } from "@/actions/notification.actions";
 interface TicketTypeInput {
   name: string;
   price: number;
@@ -28,6 +31,8 @@ interface ActionResponse<T> {
   success: boolean;
   message?: string;
   data?: T;
+  /** True when a team member's change took a live event off the public site until it is re-approved. */
+  sentForReview?: boolean;
   error?: string;
   alreadyUsed?: boolean;
 }
@@ -629,6 +634,7 @@ const validateUserPermission = async (eventId: string) => {
       data: {
         userId,
         isAdmin: true,
+        isStaff: false,
       },
     };
   }
@@ -652,6 +658,22 @@ const validateUserPermission = async (eventId: string) => {
       data: {
         userId,
         isAdmin: false,
+        isStaff: false,
+      },
+    };
+  }
+
+  // Team member: a Manager with MANAGE_EVENTS on this event (DB-checked). Their changes are limited by
+  // staffTicketChangeDecision: prices / ticket types are locked once the event starts, and changing them
+  // before then sends a live event back to review.
+  const access = await resolveEventAccess({ id: userId, role: role as string }, eventId);
+  if (access?.via === "STAFF" && can(access, "MANAGE_EVENTS")) {
+    return {
+      success: true,
+      data: {
+        userId,
+        isAdmin: false,
+        isStaff: true,
       },
     };
   }
@@ -661,6 +683,17 @@ const validateUserPermission = async (eventId: string) => {
     message: "You do not have permission to manage tickets for this event",
   };
 };
+
+// Takes a live event off the public site until an admin re-approves it. Returns whether it did.
+async function sendEventBackToReview(eventId: string): Promise<boolean> {
+  const r = await prisma.event.updateMany({
+    where: { id: eventId, publishedStatus: "PUBLISHED" },
+    data: { publishedStatus: "PENDING_REVIEW" },
+  });
+  if (r.count === 0) return false;
+  await createEventNotification(eventId, "EVENT_SUBMITTED");
+  return true;
+}
 
 export async function getTicketTypesByEvent(
   eventId: string,
@@ -740,6 +773,13 @@ export async function createTicketType(
       };
     }
 
+    let needsReview = false;
+    if (permissionCheck.data?.isStaff) {
+      const decision = staffTicketChangeDecision(hasEventStarted(event), { kind: "create" });
+      if (!decision.allowed) return { success: false, message: decision.message };
+      needsReview = decision.needsReview;
+    }
+
     // Create new ticket type
     const newTicketType = await prisma.ticketType.create({
       data: {
@@ -751,6 +791,8 @@ export async function createTicketType(
       },
     });
 
+    const sentForReview = needsReview ? await sendEventBackToReview(data.eventId) : false;
+
     revalidatePath(`/admin/events/${data.eventId}`);
     revalidatePath(`/dashboard/events/${data.eventId}`);
     revalidatePath(`/events/${data.eventId}`);
@@ -759,6 +801,7 @@ export async function createTicketType(
       success: true,
       message: "Ticket type created successfully",
       data: newTicketType,
+      sentForReview,
     };
   } catch (error) {
     console.error("Error creating ticket type:", error);
@@ -798,6 +841,14 @@ export async function updateTicketType(
       };
     }
 
+    let needsReview = false;
+    if (permissionCheck.data?.isStaff) {
+      const priceChanged = Math.abs(Number(ticketType.price) - Number(data.price)) > 0.001;
+      const decision = staffTicketChangeDecision(hasEventStarted(ticketType.event), { kind: "update", priceChanged });
+      if (!decision.allowed) return { success: false, message: decision.message, data: null };
+      needsReview = decision.needsReview;
+    }
+
     // Update ticket type
     const updatedTicketType = await prisma.ticketType.update({
       where: { id: data.id },
@@ -813,6 +864,8 @@ export async function updateTicketType(
       },
     });
 
+    const sentForReview = needsReview ? await sendEventBackToReview(ticketType.eventId) : false;
+
     revalidatePath(`/admin/events/${ticketType.eventId}`);
     revalidatePath(`/dashboard/events/${ticketType.eventId}`);
     revalidatePath(`/events/${ticketType.eventId}`);
@@ -821,6 +874,7 @@ export async function updateTicketType(
       success: true,
       message: "Ticket type updated successfully",
       data: updatedTicketType,
+      sentForReview,
     };
   } catch (error) {
     console.error("Error updating ticket type:", error);
@@ -869,10 +923,19 @@ export async function deleteTicketType(
       };
     }
 
+    let needsReview = false;
+    if (permissionCheck.data?.isStaff) {
+      const decision = staffTicketChangeDecision(hasEventStarted(ticketType.event), { kind: "delete" });
+      if (!decision.allowed) return { success: false, message: decision.message, data: null };
+      needsReview = decision.needsReview;
+    }
+
     // Delete ticket type
     await prisma.ticketType.delete({
       where: { id },
     });
+
+    const sentForReview = needsReview ? await sendEventBackToReview(ticketType.eventId) : false;
 
     revalidatePath(`/admin/events/${ticketType.eventId}`);
     revalidatePath(`/dashboard/events/${ticketType.eventId}`);
@@ -881,6 +944,7 @@ export async function deleteTicketType(
     return {
       success: true,
       message: "Ticket type deleted successfully",
+      sentForReview,
     };
   } catch (error) {
     console.error("Error deleting ticket type:", error);

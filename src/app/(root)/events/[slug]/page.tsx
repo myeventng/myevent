@@ -149,6 +149,13 @@ export default async function EventPage({ params }: EventPageProps) {
 
   const isEventPast = new Date(event.endDateTime) < new Date();
   const isVotingContest = event.eventType === EventType.VOTING_CONTEST;
+  // Organizer opt-in: from the start until the end, tell visitors tickets are sold at the gate
+  // (even if online stock is gone, which is when the notice matters most).
+  const showGateSales =
+    !isVotingContest &&
+    !isEventPast &&
+    !!event.gateSalesEnabled &&
+    new Date(event.startDateTime) <= new Date();
 
   // For voting contests, check if voting period is active
   const isVotingActive =
@@ -850,7 +857,9 @@ export default async function EventPage({ params }: EventPageProps) {
             </Card>
 
             {/* Ticket Booking for Standard Events */}
-            {!isVotingContest && !isEventPast && availableTickets > 0 && (
+            {!isVotingContest &&
+              !isEventPast &&
+              (availableTickets > 0 || showGateSales) && (
               <EventTicketBooking
                 event={event}
                 ticketTypes={event.ticketTypes || []}
@@ -892,7 +901,7 @@ export default async function EventPage({ params }: EventPageProps) {
               </Card>
             )}
 
-            {!isVotingContest && !isEventPast && availableTickets === 0 && (
+            {!isVotingContest && !isEventPast && availableTickets === 0 && !showGateSales && (
               <Card>
                 <CardContent className="p-6 text-center">
                   <Users className="h-12 w-12 text-muted-foreground mx-auto mb-4" />
