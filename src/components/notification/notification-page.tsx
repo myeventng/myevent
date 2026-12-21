@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { format } from 'date-fns';
 import {
   Bell,
@@ -27,6 +27,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { TablePagination, usePagination } from '@/components/ui/table-pagination';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -72,11 +73,16 @@ interface NotificationsPagesProps {
   isAdmin?: boolean;
 }
 
+const NOTIFICATION_CHUNK = 100;
+
 export function NotificationsPage({
   isAdmin = false,
 }: NotificationsPagesProps) {
   const [notifications, setNotifications] = useState<any[]>([]);
   const [filteredNotifications, setFilteredNotifications] = useState<any[]>([]);
+  // How many of the newest notifications to fetch; grows by one chunk each time "Load older" is used.
+  const loadedRef = useRef(NOTIFICATION_CHUNK);
+  const [hasMore, setHasMore] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
@@ -85,6 +91,10 @@ export function NotificationsPage({
   const [filterPriority, setFilterPriority] = useState<string>('all');
   const [activeTab, setActiveTab] = useState('all');
   const [viewMode, setViewMode] = useState<'list' | 'grouped'>('list');
+  const pager = usePagination(filteredNotifications, {
+    pageSize: 25,
+    resetKey: `${searchTerm}|${filterStatus}|${filterType}|${filterPriority}|${activeTab}|${viewMode}`,
+  });
   const [showSettings, setShowSettings] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
 
@@ -93,13 +103,14 @@ export function NotificationsPage({
     setIsLoading(true);
     try {
       const [notificationsRes, countRes] = await Promise.all([
-        getUserNotifications(100, 0),
+        getUserNotifications(loadedRef.current, 0),
         getUnreadNotificationCount(),
       ]);
 
       if (notificationsRes.success && notificationsRes.data) {
         setNotifications(notificationsRes.data);
         setFilteredNotifications(notificationsRes.data);
+        setHasMore(notificationsRes.data.length >= loadedRef.current);
       }
 
       if (countRes.success && typeof countRes.data === 'number') {
@@ -446,9 +457,9 @@ export function NotificationsPage({
     </Card>
   );
 
-  // Render grouped notifications
+  // Render grouped notifications (only the current page, so a long history stays fast)
   const renderGroupedNotifications = () => {
-    const groupedByDate = groupNotificationsByDate(filteredNotifications);
+    const groupedByDate = groupNotificationsByDate(pager.pageItems);
     const sortedDates = Object.keys(groupedByDate).sort(
       (a, b) => new Date(b).getTime() - new Date(a).getTime()
     );
@@ -792,21 +803,25 @@ export function NotificationsPage({
               renderGroupedNotifications()
             ) : (
               <div className="space-y-2">
-                {filteredNotifications.map(renderNotificationItem)}
+                {pager.pageItems.map(renderNotificationItem)}
               </div>
             )}
           </div>
 
+          <TablePagination {...pager} label="notifications" />
+
           {/* Load More Button */}
-          {filteredNotifications.length >= 100 && (
+          {hasMore && (
             <div className="flex justify-center mt-6">
               <Button
                 variant="outline"
+                disabled={isLoading}
                 onClick={() => {
-                  toast.info('Load more functionality to be implemented');
+                  loadedRef.current += NOTIFICATION_CHUNK;
+                  fetchNotifications();
                 }}
               >
-                Load More Notifications
+                Load older notifications
               </Button>
             </div>
           )}

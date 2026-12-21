@@ -4,6 +4,7 @@ import { useCommissionVisibility } from '@/hooks/use-commission-visibility';
 
 import { useState, useEffect } from 'react';
 import { format } from 'date-fns';
+import { TablePagination, usePagination } from '@/components/ui/table-pagination';
 import {
   Card,
   CardContent,
@@ -129,6 +130,9 @@ export function OrganizerOrderManagement({
   const [customerTypeFilter, setCustomerTypeFilter] = useState<string>('all');
   const [eventFilter, setEventFilter] = useState<string>('all');
   const [dateRange, setDateRange] = useState<string>('all');
+  const pager = usePagination(filteredOrders, {
+    resetKey: `${searchTerm}|${statusFilter}|${customerTypeFilter}|${eventFilter}|${dateRange}`,
+  });
   const [selectedOrder, setSelectedOrder] = useState<any>(null);
   const [showOrderDetail, setShowOrderDetail] = useState(false);
 
@@ -757,7 +761,7 @@ export function OrganizerOrderManagement({
                     </TableCell>
                   </TableRow>
                 ) : (
-                  filteredOrders.map((order) => {
+                  pager.pageItems.map((order) => {
                     const customerInfo = getCustomerInfo(order);
 
                     return (
@@ -959,6 +963,7 @@ export function OrganizerOrderManagement({
               </TableBody>
             </Table>
           </div>
+          <TablePagination {...pager} label="orders" />
         </CardContent>
       </Card>
 

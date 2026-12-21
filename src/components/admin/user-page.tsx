@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 // import { DashboardLayout } from '@/components/layout/dashboard-layout';
 import { AuthUser } from '@/lib/auth-client';
 import { Button } from '@/components/ui/button';
+import { TablePagination, usePagination } from '@/components/ui/table-pagination';
 import {
   Card,
   CardContent,
@@ -87,6 +88,9 @@ export default function UsersPage({ initialUsers, session }: UsersPageProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState('all-roles');
   const [statusFilter, setStatusFilter] = useState('all-status');
+  const pager = usePagination(filteredUsers, {
+    resetKey: `${searchQuery}|${roleFilter}|${statusFilter}`,
+  });
 
   // States for user actions
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
@@ -259,7 +263,7 @@ export default function UsersPage({ initialUsers, session }: UsersPageProps) {
                     </TableCell>
                   </TableRow>
                 ) : (
-                  filteredUsers.map((user) => {
+                  pager.pageItems.map((user) => {
                     const initials = getUserInitials(user.name);
                     const isAdmin = user.role === 'ADMIN';
                     const isSuperAdmin = user.subRole === 'SUPER_ADMIN';
@@ -390,13 +394,7 @@ export default function UsersPage({ initialUsers, session }: UsersPageProps) {
             </Table>
           </div>
 
-          <div className="flex items-center justify-between mt-4">
-            <div className="text-sm text-muted-foreground">
-              Showing <strong>1-{filteredUsers.length}</strong> of{' '}
-              <strong>{users.length}</strong> users
-            </div>
-            {/* Pagination would go here */}
-          </div>
+          <TablePagination {...pager} label="users" className="mt-4" />
         </CardContent>
       </Card>
 

@@ -213,3 +213,56 @@ Known limitation: a person who registered earlier but never verified their email
 - Fixes found on the way: ticket-type actions previously rejected team members outright, so a manager's price edits were silently dropped while the form said "updated successfully". They are now allowed under the rules above, and the form reports any ticket change that was refused. A user who is an organizer in their own right but also a team member on someone else's event can now edit it as a team member.
 
 Not verified: DB-backed integration tests and a browser run (no database or browser in the build sandbox). The unit tests mock the database and auth.
+
+
+## Large paid orders (100+ tickets): fulfilment fix, recovery, and pagination
+
+### What went wrong
+A guest paid for 100 tickets. Paystack took the money, but ticket creation failed and the order was left
+`FAILED` with no tickets and the stock untouched. In `completeOrder` all 100 tickets (each with a nested
+include) were created inside ONE database transaction with a 15 second limit, which is very likely what timed out
+(check Vercel logs for "Transaction already closed" / Prisma P2028 to confirm). The error handler then marked the
+order FAILED even though the customer had paid. A single email with 100 inline QR codes and 100 PDF attachments
+was also too heavy to build and send.
+
+### What changed
+* `src/lib/orders/fulfillment.ts` (new): tickets are created in batches of 50. Each batch is its own short
+  transaction that also takes that many off the ticket type's stock (guarded, so stock can never go negative).
+  It is resumable: tickets already created for the order are counted and only the remainder is created, so
+  running it again never duplicates tickets or double-deducts stock.
+* `completeOrder`: uses the above; the order is marked COMPLETED only after every ticket exists; once Paystack has
+  confirmed the payment, a failure leaves the order PENDING and retryable instead of FAILED; a processing lock
+  older than 3 minutes (a killed serverless run) is taken over instead of blocking the order forever; emails for
+  big orders are sent after the response.
+* `email-service.ts`: more than 10 tickets are emailed in parts of 10 ("part 2 of 10"). A failed part does not
+  stop the rest.
+* Payment webhook and callback: `maxDuration = 60`; a retryable failure now answers HTTP 503 so Paystack retries.
+* `recoverPaidOrder(orderId)` (admin only) and an "Issue tickets (recover paid order)" button in the order
+  detail modal. It re-verifies the payment with Paystack (status and exact amount), creates the missing tickets,
+  deducts stock, completes the order, emails the tickets and writes an audit log entry. It refuses refunded
+  orders and never creates tickets for an unpaid one. The modal's "Email Customer" now works for guest orders.
+
+### Fixing order hx7dl7ui
+Deploy, open Admin > Orders > the order, click "Issue tickets (recover paid order)" and confirm. Expect 100 tickets,
+Regular stock 255 to 155, status Completed, and the tickets emailed to ekundayodennisbolu@gmail.com in 10 emails.
+
+### Pagination
+Shared `usePagination` + `<TablePagination>` (`src/lib/pagination.ts`, `src/components/ui/table-pagination.tsx`):
+page numbers, rows per page (10/25/50/100), "Showing 51-75 of 101". Added to admin orders, organizer orders,
+users, notifications (also a working "Load older notifications"; it was capped at 100 with a placeholder button),
+payouts, blog posts, blog categories and invite-only guest lists. Tables that already page on the server (events,
+contact messages, subscribers, email logs, etc.) were left alone. This is client-side paging over the loaded list:
+search, filters, stats and CSV export still see every row. The order lists are still fetched in full.
+
+### Tests
+`order-fulfillment`, `complete-order-large`, `pagination`, `table-pagination-render`. Not run: database-backed
+tests and a real browser.
+
+
+### Buyer guidance for large orders (follow-up)
+* Booking form: from 10 tickets a notice explains that tickets are created after payment (can take minutes), arrive
+  as N emails of up to 10, to pay only once, and to double-check the email address.
+* Payment success page: if the order is not yet COMPLETED with all its tickets it shows "Payment received, preparing
+  your tickets" (do not pay again, order reference, contact support after 30 minutes) and refreshes itself; large
+  completed orders say how many emails to expect.
+* Payment callback: a paid order that is only delayed now lands on that success page instead of the error page.

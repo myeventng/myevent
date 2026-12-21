@@ -25,6 +25,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 import { initiateOrder } from '@/actions/order.actions';
+import { emailPartsFor, isLargeOrder, EMAIL_BATCH_SIZE } from '@/lib/orders/large-order';
 import { useSession } from '@/lib/auth-client';
 import { AuthModal } from '@/components/auth/auth-modal';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -574,6 +575,37 @@ export function EventTicketBooking({
                 </div>
               </div>
             </>
+          )}
+
+          {/* Guidance for big orders */}
+          {isLargeOrder(getTotalQuantity()) && !event.isFree && (
+            <Alert className="border-amber-300 bg-amber-50" role="note">
+              <Clock className="h-4 w-4 text-amber-600" />
+              <AlertDescription className="text-amber-900 space-y-1.5">
+                <p className="font-medium">
+                  Buying {getTotalQuantity()} tickets? Please read before paying.
+                </p>
+                <ul className="list-disc pl-4 space-y-1 text-sm">
+                  <li>
+                    Your tickets are created after payment is confirmed. For a
+                    large order this can take a few minutes.
+                  </li>
+                  <li>
+                    They are emailed in {emailPartsFor(getTotalQuantity())} parts of up
+                    to {EMAIL_BATCH_SIZE} tickets each. Check your inbox and spam
+                    folder for all of them.
+                  </li>
+                  <li>
+                    <strong>Pay only once.</strong> Do not refresh or pay again if
+                    the page is slow. Your payment is safe and your tickets will
+                    still be issued.
+                  </li>
+                  <li>
+                    Double-check your email address. Every ticket is sent there.
+                  </li>
+                </ul>
+              </AlertDescription>
+            </Alert>
           )}
 
           {/* Purchase Mode Tabs */}

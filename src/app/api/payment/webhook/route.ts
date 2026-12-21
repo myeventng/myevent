@@ -8,6 +8,9 @@ import crypto from "crypto";
 import { isGenerationReference, settleFromWebhook } from "@/lib/ticket-generation/paystack";
 import { processNextPart } from "@/lib/ticket-generation/service";
 
+// Big orders create hundreds of tickets and send several emails; 60s is the limit every Vercel plan allows.
+export const maxDuration = 60;
+
 export async function POST(request: NextRequest) {
   try {
     const body = await request.text();
@@ -147,10 +150,15 @@ export async function POST(request: NextRequest) {
             `Webhook: Failed to complete order ${order.id}:`,
             result.message,
           );
-          return NextResponse.json({
-            status: "completion_failed",
-            error: result.message,
-          });
+          // A temporary failure on a PAID order (e.g. a database timeout while creating tickets): answer with
+          // an error status so Paystack retries the webhook later instead of treating it as delivered.
+          return NextResponse.json(
+            {
+              status: "completion_failed",
+              error: result.message,
+            },
+            { status: result.retryable ? 503 : 200 },
+          );
         }
       }
     }

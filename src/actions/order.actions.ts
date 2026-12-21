@@ -16,12 +16,24 @@ import { emailService } from "@/lib/email-service";
 import { getCachedSetting } from "@/lib/platform-settings";
 import { calculateCommissionForAmount, orderCommissionSnapshot } from "@/lib/commission-service";
 import { getCommissionVisibility } from "@/lib/commission-visibility";
+import { after } from "next/server";
+import {
+  createMissingTickets,
+  mergeSelections,
+  planMissing,
+  InsufficientStockError,
+  LOCK_STALE_MS,
+  type FulfillDb,
+} from "@/lib/orders/fulfillment";
+import { TICKET_EMAIL_BATCH_SIZE } from "@/lib/email-service";
 
 interface ActionResponse<T> {
   success: boolean;
   message?: string;
   data?: T;
   error?: string;
+  /** True when the failure is temporary (e.g. a paid order whose tickets could not all be created yet). */
+  retryable?: boolean;
 }
 
 interface InitiateOrderInput {
@@ -323,12 +335,21 @@ export async function completeOrder(
 ): Promise<ActionResponse<any>> {
   console.log(`🔄 Starting order completion for: ${orderId}`);
 
+  // Set once Paystack has confirmed the money. From then on a failure must never turn the order into
+  // FAILED: the customer has paid, so it stays retryable until the tickets exist.
+  let paymentConfirmed = false;
+
   try {
     // STEP 1: Try to acquire processing lock
+    // A lock older than LOCK_STALE_MS belongs to a run that was killed (serverless timeout, deploy, crash),
+    // so it is taken over instead of blocking the order forever.
     const lockAcquired = await prisma.order.updateMany({
       where: {
         id: orderId,
-        processingLockAt: null, // Only update if not already locked
+        OR: [
+          { processingLockAt: null },
+          { processingLockAt: { lt: new Date(Date.now() - LOCK_STALE_MS) } },
+        ],
       },
       data: {
         processingLockAt: new Date(),
@@ -510,6 +531,7 @@ export async function completeOrder(
         });
         return { success: false, message: "Payment amount mismatch" };
       }
+      paymentConfirmed = true;
     }
 
     let ticketSelections = [];
@@ -536,169 +558,149 @@ export async function completeOrder(
       `📊 Processing ${ticketSelections.length} ticket type(s) for order ${orderId}`,
     );
 
-    // Validate ticket availability
-    for (const selection of ticketSelections) {
+    // Work out what is still missing. This is resumable: tickets already created for this order by an
+    // earlier attempt that died part-way are kept, and only the remainder is created.
+    const wanted = mergeSelections(ticketSelections);
+    if (!wanted.length) {
+      await prisma.order.update({
+        where: { id: orderId },
+        data: { processingLockAt: null },
+      });
+      return { success: false, message: "No ticket selections found" };
+    }
+
+    const alreadyCreated = await prisma.ticket.groupBy({
+      by: ["ticketTypeId"],
+      where: { orderId: order.id },
+      _count: { _all: true },
+    });
+    const plan = planMissing(
+      wanted,
+      new Map(alreadyCreated.map((g) => [g.ticketTypeId, g._count._all])),
+    );
+
+    // Validate ticket availability for what is still to be created
+    for (const item of plan) {
       const ticketType = order.event.ticketTypes.find(
-        (tt) => tt.id === selection.ticketTypeId,
+        (tt) => tt.id === item.ticketTypeId,
       );
-      if (!ticketType || ticketType.quantity < selection.quantity) {
+      if (!ticketType || ticketType.quantity < item.missing) {
         await prisma.order.update({
           where: { id: orderId },
           data: { processingLockAt: null },
         });
         return {
           success: false,
-          message: `Insufficient tickets available for ${selection.name || "selected type"}`,
+          message: `Insufficient tickets available for ${item.name || ticketType?.name || "selected type"}`,
         };
       }
     }
 
-    // Execute order completion in transaction
-    const result = await prisma.$transaction(
-      async (tx) => {
-        // Double-check no tickets exist
-        const existingTicketsCount = await tx.ticket.count({
-          where: { orderId: order.id },
-        });
-
-        if (existingTicketsCount > 0) {
-          console.log(
-            `⚠️ Found ${existingTicketsCount} existing tickets in transaction`,
-          );
-          throw new Error(
-            "DUPLICATE_PREVENTION: Tickets already exist for this order",
-          );
-        }
-
-        // Update order status
-        const updatedOrder = await tx.order.update({
-          where: { id: order.id },
-          data: {
-            paymentStatus: "COMPLETED",
-            processedAt: new Date(),
-          },
-          include: {
-            buyer: true,
-            event: { include: { venue: { include: { city: true } } } },
-          },
-        });
-
-        // Create tickets
-        const ticketsToCreate = [];
-        for (const selection of ticketSelections) {
-          for (let i = 0; i < selection.quantity; i++) {
-            const ticketId = generateTicketId();
-            const qrCodeData = JSON.stringify({
-              type: "EVENT_TICKET",
-              ticketId,
-              eventId: order.event.id,
-              userId: order.buyerId || null,
-              orderId: order.id,
-              isGuestPurchase,
-              guestEmail,
-              guestName,
-              issuedAt: Date.now(),
-            });
-
-            ticketsToCreate.push({
-              ticketId,
-              userId: order.buyerId || null,
-              ticketTypeId: selection.ticketTypeId,
-              orderId: order.id,
-              status: TicketStatus.UNUSED,
-              purchasedAt: new Date(),
-              qrCodeData,
-            });
-          }
-        }
-
-        console.log(`🎫 Creating exactly ${ticketsToCreate.length} tickets`);
-
-        const createdTickets = await Promise.all(
-          ticketsToCreate.map((ticket) =>
-            tx.ticket.create({
-              data: ticket,
-              include: {
-                ticketType: {
-                  include: {
-                    event: { include: { venue: { include: { city: true } } } },
-                  },
-                },
-                user: {
-                  select: { id: true, name: true, email: true },
-                },
-              },
-            }),
-          ),
-        );
-
-        console.log(`✅ Successfully created ${createdTickets.length} tickets`);
-
-        // Update ticket type quantities
-        for (const selection of ticketSelections) {
-          await tx.ticketType.update({
-            where: { id: selection.ticketTypeId },
-            data: { quantity: { decrement: selection.quantity } },
-          });
-        }
-
-        return { tickets: createdTickets, order: updatedOrder };
-      },
-      {
-        maxWait: 10000,
-        timeout: 15000,
-      },
+    // Tickets are created in small batches, each in its own short transaction together with its stock
+    // deduction (one huge transaction timed out on big orders and left paid orders marked FAILED).
+    console.log(
+      `🎫 Creating ${plan.reduce((n, p) => n + p.missing, 0)} missing ticket(s) for order ${orderId}`,
     );
-
-    // Release lock after successful completion
-    await prisma.order.update({
-      where: { id: orderId },
-      data: { processingLockAt: null },
+    await createMissingTickets(prisma as unknown as FulfillDb, {
+      orderId: order.id,
+      eventId: order.event.id,
+      buyerId: order.buyerId || null,
+      selections: wanted,
+      isGuestPurchase,
+      guestEmail,
+      guestName,
+      ticketTypeNames: new Map(
+        order.event.ticketTypes.map((tt) => [tt.id, tt.name]),
+      ),
     });
+
+    // Every ticket exists now: mark the order completed and release the lock in one write.
+    const [updatedOrder, allTickets] = await Promise.all([
+      prisma.order.update({
+        where: { id: order.id },
+        data: {
+          paymentStatus: "COMPLETED",
+          processedAt: new Date(),
+          processingLockAt: null,
+        },
+        include: {
+          buyer: true,
+          event: { include: { venue: { include: { city: true } } } },
+        },
+      }),
+      prisma.ticket.findMany({
+        where: { orderId: order.id },
+        orderBy: [{ purchasedAt: "asc" }, { id: "asc" }],
+        include: {
+          ticketType: {
+            include: {
+              event: { include: { venue: { include: { city: true } } } },
+            },
+          },
+          user: { select: { id: true, name: true, email: true } },
+        },
+      }),
+    ]);
+    const result = { tickets: allTickets, order: updatedOrder };
 
     console.log(
       `✅ Order ${orderId} completed with ${result.tickets.length} tickets`,
     );
 
-    // Post-transaction operations
-    try {
-      if (order.buyerId) {
-        await createTicketNotification(result.order.id, "TICKET_PURCHASED");
-      }
+    // Post-completion: notification + ticket email. Large orders send many emails (10 tickets each), which
+    // can take a while, so they run after the response is sent; the buyer's payment is already settled and
+    // the tickets exist either way. A failed email can always be re-sent with "Send Tickets by Email".
+    const deliverTickets = async () => {
+      try {
+        if (order.buyerId) {
+          await createTicketNotification(result.order.id, "TICKET_PURCHASED");
+        }
 
-      const recipientEmail = isGuestPurchase ? guestEmail : order.buyer?.email;
-      const recipientName = isGuestPurchase ? guestName : order.buyer?.name;
+        const recipientEmail = isGuestPurchase ? guestEmail : order.buyer?.email;
+        const recipientName = isGuestPurchase ? guestName : order.buyer?.name;
 
-      if (recipientEmail && recipientName) {
-        const ticketsWithGuestInfo = result.tickets.map((ticket) => ({
-          ...ticket,
-          user: isGuestPurchase
-            ? {
-                id: null,
-                name: recipientName,
-                email: recipientEmail,
-              }
-            : ticket.user,
-        }));
-
-        await emailService.sendTicketEmail(
-          {
-            ...result.order,
-            buyer: isGuestPurchase
+        if (recipientEmail && recipientName) {
+          const ticketsWithGuestInfo = result.tickets.map((ticket) => ({
+            ...ticket,
+            user: isGuestPurchase
               ? {
                   id: null,
                   name: recipientName,
                   email: recipientEmail,
                 }
-              : result.order.buyer,
-          },
-          ticketsWithGuestInfo,
-        );
+              : ticket.user,
+          }));
 
-        console.log(`✅ Ticket email sent to ${recipientEmail}`);
+          await emailService.sendTicketEmail(
+            {
+              ...result.order,
+              buyer: isGuestPurchase
+                ? {
+                    id: null,
+                    name: recipientName,
+                    email: recipientEmail,
+                  }
+                : result.order.buyer,
+            },
+            ticketsWithGuestInfo,
+          );
+
+          console.log(`✅ Ticket email sent to ${recipientEmail}`);
+        }
+      } catch (error) {
+        console.error("Post-completion operations failed:", error);
       }
-    } catch (error) {
-      console.error("Post-completion operations failed:", error);
+    };
+
+    if (result.tickets.length > TICKET_EMAIL_BATCH_SIZE) {
+      try {
+        after(deliverTickets);
+      } catch {
+        // Not inside a request (e.g. a script): just do it inline.
+        await deliverTickets();
+      }
+    } else {
+      await deliverTickets();
     }
 
     revalidatePath("/dashboard/tickets");
@@ -744,6 +746,23 @@ export async function completeOrder(
       };
     }
 
+    const reason =
+      error instanceof Error ? error.message : "Failed to complete order";
+
+    // Money has been taken, so keep the order retryable (PENDING) rather than FAILED. The Paystack
+    // webhook retry, the payment callback, or an admin's "Recover paid order" will finish it; tickets
+    // already created are kept and only the rest is made.
+    if (paymentConfirmed) {
+      console.error(
+        `⚠️ Order ${orderId} is paid but ticket creation did not finish; left retryable. Reason: ${reason}`,
+      );
+      return {
+        success: false,
+        retryable: !(error instanceof InsufficientStockError),
+        message: `Payment received but tickets could not all be created yet (${reason}). It will be retried; an admin can also use "Recover paid order".`,
+      };
+    }
+
     try {
       await prisma.order.update({
         where: { id: orderId },
@@ -758,8 +777,7 @@ export async function completeOrder(
 
     return {
       success: false,
-      message:
-        error instanceof Error ? error.message : "Failed to complete order",
+      message: reason,
     };
   }
 }
@@ -964,6 +982,136 @@ export async function getAllOrders(): Promise<ActionResponse<any[]>> {
 }
 
 // Resend tickets email (admin only)
+/**
+ * Admin only. Finishes a PAID order whose tickets were not (fully) created, e.g. the checkout succeeded at
+ * Paystack but ticket creation failed. It never trusts the order row: it asks Paystack to confirm the
+ * payment (status "success" and the exact amount) and only then creates the missing tickets, deducts the
+ * stock for them, marks the order completed and emails the tickets. Safe to run more than once: tickets
+ * that already exist are kept and counted, never duplicated.
+ */
+export async function recoverPaidOrder(
+  orderId: string,
+): Promise<ActionResponse<{ ticketsCreated: number; ticketsTotal: number; status: string }>> {
+  const headersList = await headers();
+  const session = await auth.api.getSession({ headers: headersList });
+  if (!session) return { success: false, message: "Not authenticated" };
+
+  const isAdmin =
+    session.user.role === "ADMIN" &&
+    ["STAFF", "SUPER_ADMIN"].includes(session.user.subRole);
+  if (!isAdmin) return { success: false, message: "Not authorized" };
+
+  try {
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        paystackId: true,
+        paymentStatus: true,
+        quantity: true,
+        purchaseNotes: true,
+        totalAmount: true,
+        eventId: true,
+        _count: { select: { tickets: true } },
+      },
+    });
+    if (!order) return { success: false, message: "Order not found" };
+    if (order.paymentStatus === PaymentStatus.REFUNDED) {
+      return { success: false, message: "This order was refunded; tickets cannot be issued" };
+    }
+    if (!order.paystackId) {
+      return { success: false, message: "This order has no Paystack reference, so the payment cannot be verified" };
+    }
+
+    const wantedTotal = mergeSelections(
+      (() => {
+        try {
+          return JSON.parse(order.purchaseNotes || "{}").selections;
+        } catch {
+          return [];
+        }
+      })(),
+    ).reduce((n, s) => n + s.quantity, 0);
+
+    if (
+      order.paymentStatus === PaymentStatus.COMPLETED &&
+      wantedTotal > 0 &&
+      order._count.tickets >= wantedTotal
+    ) {
+      return {
+        success: true,
+        message: "This order is already complete. Use \"Send Tickets by Email\" to re-send the tickets.",
+        data: { ticketsCreated: 0, ticketsTotal: order._count.tickets, status: order.paymentStatus },
+      };
+    }
+
+    // Clear a stuck lock and put a FAILED order back to PENDING so it can be processed again.
+    // completeOrder re-verifies the payment with Paystack before creating anything.
+    await prisma.order.update({
+      where: { id: order.id },
+      data: {
+        processingLockAt: null,
+        ...(order.paymentStatus === PaymentStatus.FAILED
+          ? { paymentStatus: PaymentStatus.PENDING }
+          : {}),
+      },
+    });
+
+    const before = order._count.tickets;
+    const result = await completeOrder(order.id, order.paystackId);
+
+    const after = await prisma.order.findUnique({
+      where: { id: order.id },
+      select: { paymentStatus: true, _count: { select: { tickets: true } } },
+    });
+
+    // If nothing could be completed, a FAILED order goes back to FAILED so it is not left looking pending.
+    if (!result.success && !result.retryable && order.paymentStatus === PaymentStatus.FAILED && after?.paymentStatus === PaymentStatus.PENDING) {
+      await prisma.order.update({ where: { id: order.id }, data: { paymentStatus: PaymentStatus.FAILED } });
+    }
+
+    await prisma.auditLog
+      .create({
+        data: {
+          userId: session.user.id,
+          action: "UPDATE",
+          entity: "ORDER_RECOVERY",
+          entityId: order.id,
+          oldValues: { paymentStatus: order.paymentStatus, tickets: before },
+          newValues: {
+            paymentStatus: after?.paymentStatus,
+            tickets: after?._count.tickets ?? before,
+            success: result.success,
+            message: result.message,
+          },
+        },
+      })
+      .catch((e) => console.error("recoverPaidOrder audit log failed:", e));
+
+    revalidatePath("/dashboard/orders");
+    revalidatePath("/dashboard/admin/orders");
+
+    const total = after?._count.tickets ?? before;
+    if (!result.success) {
+      return { success: false, message: result.message || "Could not recover this order", retryable: result.retryable };
+    }
+    return {
+      success: true,
+      message:
+        total > TICKET_EMAIL_BATCH_SIZE
+          ? `Order recovered: ${total} tickets issued. The tickets are being emailed in parts of ${TICKET_EMAIL_BATCH_SIZE}; this can take a minute or two.`
+          : `Order recovered: ${total} ticket(s) issued and emailed.`,
+      data: { ticketsCreated: total - before, ticketsTotal: total, status: String(after?.paymentStatus) },
+    };
+  } catch (error) {
+    console.error("recoverPaidOrder error:", error);
+    return {
+      success: false,
+      message: error instanceof Error ? error.message : "Failed to recover order",
+    };
+  }
+}
+
 export async function resendOrderTickets(orderId: string) {
   const headersList = await headers();
   const session = await auth.api.getSession({ headers: headersList });

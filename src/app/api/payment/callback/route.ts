@@ -6,6 +6,9 @@ import { verifyVotePayment } from '@/actions/voting-contest.actions';
 import crypto from 'crypto';
 import { isGenerationReference, verifyAndSettleGeneration } from '@/lib/ticket-generation/paystack';
 
+// Big orders create hundreds of tickets and send several emails; 60s is the limit every Vercel plan allows.
+export const maxDuration = 60;
+
 // CRITICAL: Process references to prevent duplicate processing
 const processingReferences = new Map<string, Promise<any>>();
 
@@ -155,6 +158,13 @@ export async function GET(request: NextRequest) {
 
       if (!result.success) {
         console.error(`❌ Failed to complete order:`, result.message);
+        // Paid but not finished yet (e.g. a slow database): do not show the buyer an error. The webhook retry
+        // or an admin finishes the order, and the success page shows a "tickets are being prepared" state.
+        if (result.retryable) {
+          throw Object.assign(new Error(result.message || 'Order is still processing'), {
+            retryableOrder: { orderId: order.id, isGuest: isGuestPurchase, guestEmail },
+          });
+        }
         throw new Error(result.message || 'Order completion failed');
       }
 
@@ -186,6 +196,17 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(successUrl.toString());
   } catch (error) {
     console.error('❌ Payment callback error:', error);
+    const pending = (error as { retryableOrder?: { orderId: string; isGuest?: boolean; guestEmail?: string } })
+      ?.retryableOrder;
+    if (pending) {
+      const u = new URL(`${process.env.NEXT_PUBLIC_APP_URL}/payment/success`);
+      u.searchParams.set('orderId', pending.orderId);
+      if (pending.isGuest && pending.guestEmail) {
+        u.searchParams.set('guest', 'true');
+        u.searchParams.set('email', pending.guestEmail);
+      }
+      return NextResponse.redirect(u.toString());
+    }
     return NextResponse.redirect(
       `${process.env.NEXT_PUBLIC_APP_URL}/payment/error?error=system_error&message=${encodeURIComponent(
         error instanceof Error ? error.message : 'Unknown error'
@@ -282,7 +303,11 @@ export async function POST(request: NextRequest) {
           }
 
           console.log(`🔔 Webhook: Processing order ${order.id}`);
-          await completeOrder(order.id, reference, guestInfo);
+          const completed = await completeOrder(order.id, reference, guestInfo);
+          if (!completed.success && completed.retryable) {
+            // Paid but tickets not all created yet: fail the webhook so Paystack retries it.
+            throw new Error(completed.message || 'Order completion failed');
+          }
         }
       });
     }

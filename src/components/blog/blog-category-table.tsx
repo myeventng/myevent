@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { TablePagination, usePagination } from '@/components/ui/table-pagination';
 import { Plus, Edit, Trash2, Search, Palette } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -60,6 +61,8 @@ export function BlogCategoryTable({
       category.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
       category.description?.toLowerCase().includes(searchTerm.toLowerCase())
   );
+
+  const pager = usePagination(filteredCategories, { resetKey: searchTerm });
 
   const handleCreate = async (data: any) => {
     setLoading(true);
@@ -173,7 +176,7 @@ export function BlogCategoryTable({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {filteredCategories.map((category) => (
+            {pager.pageItems.map((category) => (
               <TableRow key={category.id}>
                 <TableCell>
                   <div className="flex items-center gap-3">
@@ -249,6 +252,7 @@ export function BlogCategoryTable({
           </TableBody>
         </Table>
       </div>
+      <TablePagination {...pager} label="categories" />
     </div>
   );
 }

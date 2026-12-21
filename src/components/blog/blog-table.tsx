@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { TablePagination, usePagination } from '@/components/ui/table-pagination';
 import {
   Plus,
   Edit,
@@ -96,6 +97,10 @@ export function BlogTable({
     const matchesStatus =
       statusFilter === 'all' || blog.status === statusFilter;
     return matchesSearch && matchesStatus;
+  });
+
+  const pager = usePagination(filteredBlogs, {
+    resetKey: `${searchTerm}|${statusFilter}`,
   });
 
   const handleStatusChange = async (blogId: string, newStatus: BlogStatus) => {
@@ -195,7 +200,7 @@ export function BlogTable({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {filteredBlogs.map((blog) => {
+            {pager.pageItems.map((blog) => {
               const StatusIcon = statusConfig[blog.status].icon;
               return (
                 <TableRow key={blog.id}>
@@ -307,6 +312,8 @@ export function BlogTable({
             })}
           </TableBody>
         </Table>
+
+        <TablePagination {...pager} label="posts" />
 
         {filteredBlogs.length === 0 && (
           <div className="text-center py-12">

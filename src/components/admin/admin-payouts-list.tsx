@@ -2,6 +2,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import { TablePagination, usePagination } from '@/components/ui/table-pagination';
 import { format } from 'date-fns';
 import {
   Card,
@@ -67,6 +68,9 @@ export function AdminPayoutsList() {
   const [isLoading, setIsLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const pager = usePagination(filteredPayouts, {
+    resetKey: `${searchTerm}|${statusFilter}`,
+  });
   const [selectedPayouts, setSelectedPayouts] = useState<string[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
 
@@ -379,7 +383,7 @@ export function AdminPayoutsList() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {filteredPayouts.map((payout) => (
+                  {pager.pageItems.map((payout) => (
                     <TableRow key={payout.id}>
                       <TableCell>
                         {payout.status === 'PENDING' && (
@@ -514,6 +518,7 @@ export function AdminPayoutsList() {
                   ))}
                 </TableBody>
               </Table>
+              <TablePagination {...pager} label="payouts" />
             </div>
           )}
         </CardContent>

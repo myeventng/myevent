@@ -2,6 +2,10 @@
 
 import { useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
+import {
+  TablePagination,
+  usePagination,
+} from "@/components/ui/table-pagination";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -111,6 +115,8 @@ export function GuestManagement({
   });
 
   const guests: Guest[] = formData.guests || [];
+  // Invite-only events can have hundreds of guests, so the guest table is paged.
+  const guestPager = usePagination(guests, { pageSize: 25 });
   const inviteOnly = formData.inviteOnly || {};
   const seatingEnabled = inviteOnly.enableSeatingArrangement || false;
 
@@ -168,8 +174,9 @@ export function GuestManagement({
           });
           setIsAddDialogOpen(false);
 
-          // Refresh to show the new guest
+          // Refresh to show the new guest (it is appended, so go to the last page)
           await handleRefreshGuests();
+          guestPager.setPage(Number.MAX_SAFE_INTEGER);
         } else {
           toast.error(result.message || "Failed to add guest");
         }
@@ -199,6 +206,7 @@ export function GuestManagement({
         organizerNotes: "",
       });
       setIsAddDialogOpen(false);
+      guestPager.setPage(Number.MAX_SAFE_INTEGER);
       toast.success("Guest added successfully");
     }
   };
@@ -735,10 +743,13 @@ export function GuestManagement({
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {guests.map((guest) => renderGuestRow(guest))}
+                        {guestPager.pageItems.map((guest) => renderGuestRow(guest))}
                       </TableBody>
                     </Table>
                   </div>
+                )}
+                {guests.length > 0 && (
+                  <TablePagination {...guestPager} label="guests" />
                 )}
               </CardContent>
             </Card>
@@ -975,10 +986,13 @@ export function GuestManagement({
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {guests.map((guest) => renderGuestRow(guest))}
+                      {guestPager.pageItems.map((guest) => renderGuestRow(guest))}
                     </TableBody>
                   </Table>
                 </div>
+              )}
+              {guests.length > 0 && (
+                <TablePagination {...guestPager} label="guests" />
               )}
             </CardContent>
           </Card>

@@ -3,6 +3,7 @@
 
 import { useState, useEffect } from 'react';
 import { format } from 'date-fns';
+import { TablePagination, usePagination } from '@/components/ui/table-pagination';
 import {
   Card,
   CardContent,
@@ -129,6 +130,9 @@ export function AdminOrderManagement({
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [customerTypeFilter, setCustomerTypeFilter] = useState<string>('all');
   const [dateRange, setDateRange] = useState<string>('all');
+  const pager = usePagination(filteredOrders, {
+    resetKey: `${searchTerm}|${statusFilter}|${customerTypeFilter}|${dateRange}`,
+  });
   const [selectedOrder, setSelectedOrder] = useState<any>(null);
   const [showOrderDetail, setShowOrderDetail] = useState(false);
 
@@ -698,7 +702,7 @@ export function AdminOrderManagement({
                     </TableCell>
                   </TableRow>
                 ) : (
-                  filteredOrders.map((order) => {
+                  pager.pageItems.map((order) => {
                     const customerInfo = getCustomerInfo(order);
 
                     return (
@@ -890,6 +894,7 @@ export function AdminOrderManagement({
               </TableBody>
             </Table>
           </div>
+          <TablePagination {...pager} label="orders" />
         </CardContent>
       </Card>
 

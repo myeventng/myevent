@@ -5,6 +5,9 @@ import { getServerSideAuth } from '@/lib/auth-server';
 import { redirect } from 'next/navigation';
 import { getAllOrders } from '@/actions/order.actions';
 
+// The recovery action on this page can create many tickets and send several emails.
+export const maxDuration = 60;
+
 export default async function AdminOrdersPage() {
   const session = await getServerSideAuth({
     roles: ['ADMIN'],

@@ -1,1294 +1,295 @@
 diff --git a/IMPLEMENTATION_NOTES.md b/IMPLEMENTATION_NOTES.md
-index 3b7bf6e..2546f60 100644
+index 294563c..7e1d7c3 100644
 --- a/IMPLEMENTATION_NOTES.md
 +++ b/IMPLEMENTATION_NOTES.md
-@@ -193,3 +193,23 @@ Migration `20261118120000_scanner_default_inbuilt` first pins every existing eve
- 6. **Team members stay ORDINARY** (`User.role`/`subRole` never change, by design — authority comes only from `OrganizerStaff`). The UI no longer keys off `subRole` for them: the sidebar shows *Team Events* (+ *Scanner* / *Physical Tickets* when a membership allows it), the dashboard home shows a *Your teams* card, and `/dashboard/events` lists the events they were assigned (`listStaffEvents`, no sales/buyer data). Managers with `MANAGE_EVENTS` can open the edit page; order/buyer/rating data is stripped from what is sent to them.
- 
- Known limitation: a person who registered earlier but never verified their email still goes through "Resend verification" once; the link they receive returns them to the invitation.
+@@ -257,3 +257,12 @@ search, filters, stats and CSV export still see every row. The order lists are s
+ ### Tests
+ `order-fulfillment`, `complete-order-large`, `pagination`, `table-pagination-render`. Not run: database-backed
+ tests and a real browser.
 +
 +
-+## Gate sales notice and team-member edit rules
-+
-+**Deploy:** one new column, so run `npx prisma migrate deploy` (migration `20261218120000_event_gate_sales`, adds `Event.gateSalesEnabled BOOLEAN NOT NULL DEFAULT false`). `npm run dev`/`build` already run `prisma generate`. Existing events are unaffected (default off).
-+
-+**"Buy tickets at the gate" (organizer opt-in, per event, default off)**
-+- Online sales still close the moment the event starts (`initiateOrder`, unchanged rule; its message now says so instead of "past events").
-+- Owner/admin toggle: *Scanner & gate settings* page (`/dashboard/events/:id/scanner-settings`), ticketed events only, audit-logged (`EVENT_GATE_SALES`).
-+- When ON, from the start until the end the event page shows "Tickets at the gate" instead of "online ticket sales have closed", including when online stock is sold out (the "Sold Out" card is suppressed then). After the end it says the event ended. It is display only: to actually sell at the door, generate physical tickets (allowed until the event ends).
-+- The booking card no longer says "This event has already ended" during a live show.
-+
-+**Team members (staff Managers with MANAGE_EVENTS)** - rules live in `src/lib/staff/event-edit-policy.ts` and are enforced server-side:
-+- Small edits (description, images, venue text...) on a PUBLISHED event keep it PUBLISHED.
-+- Changing the date/time, or a ticket price, or adding/removing a ticket type, sends a live event back to PENDING_REVIEW (it leaves the public site until an admin approves it).
-+- Once the event has started: date/time, prices and the set of ticket types are locked for staff. Name and quantity can still be changed. The edit form shows the fields as locked.
-+- Organizers (owners) and admins are not affected by any of this; an owner's own edits still go to review as before.
-+- Fixes found on the way: ticket-type actions previously rejected team members outright, so a manager's price edits were silently dropped while the form said "updated successfully". They are now allowed under the rules above, and the form reports any ticket change that was refused. A user who is an organizer in their own right but also a team member on someone else's event can now edit it as a team member.
-+
-+Not verified: DB-backed integration tests and a browser run (no database or browser in the build sandbox). The unit tests mock the database and auth.
-diff --git a/prisma/migrations/20261218120000_event_gate_sales/migration.sql b/prisma/migrations/20261218120000_event_gate_sales/migration.sql
-new file mode 100644
-index 0000000..50e0894
---- /dev/null
-+++ b/prisma/migrations/20261218120000_event_gate_sales/migration.sql
-@@ -0,0 +1,3 @@
-+-- Organizer opt-in: show "buy tickets at the gate" on the event page once online sales have closed.
-+-- Default false = behaviour unchanged for every existing event.
-+ALTER TABLE "Event" ADD COLUMN "gateSalesEnabled" BOOLEAN NOT NULL DEFAULT false;
-diff --git a/prisma/schema.prisma b/prisma/schema.prisma
-index 5749caa..bac0471 100644
---- a/prisma/schema.prisma
-+++ b/prisma/schema.prisma
-@@ -885,6 +885,9 @@ model Event {
++### Buyer guidance for large orders (follow-up)
++* Booking form: from 10 tickets a notice explains that tickets are created after payment (can take minutes), arrive
++  as N emails of up to 10, to pay only once, and to double-check the email address.
++* Payment success page: if the order is not yet COMPLETED with all its tickets it shows "Payment received, preparing
++  your tickets" (do not pay again, order reference, contact support after 30 minutes) and refreshes itself; large
++  completed orders say how many emails to expect.
++* Payment callback: a paid order that is only delayed now lands on that success page instead of the error page.
+diff --git a/src/app/(root)/payment/success/page.tsx b/src/app/(root)/payment/success/page.tsx
+index f12c980..4c1976e 100644
+--- a/src/app/(root)/payment/success/page.tsx
++++ b/src/app/(root)/payment/success/page.tsx
+@@ -1,12 +1,14 @@
+ // app/payment/success/page.tsx 
+ import { prisma } from '@/lib/prisma';
+ import Link from 'next/link';
+-import { CheckCircle, Mail, Download, Calendar, MapPin, Ticket, Users, ArrowRight } from 'lucide-react';
++import { CheckCircle, Clock, Mail, Download, Calendar, MapPin, Ticket, Users, ArrowRight } from 'lucide-react';
+ import { Card, CardContent } from '@/components/ui/card';
+ import { Button } from '@/components/ui/button';
+ import { Alert, AlertDescription } from '@/components/ui/alert';
+ import { Badge } from '@/components/ui/badge';
+ import { format } from 'date-fns';
++import { AutoRefresh } from '@/components/payment/auto-refresh';
++import { emailPartsFor, isLargeOrder, ticketsStillProcessing } from '@/lib/orders/large-order';
  
-   isCancelled     Boolean?        @default(false)
-   publishedStatus PublishedStatus @default(DRAFT)
-+  // Organizer opt-in. Once the event has started, online sales are closed; when this is on the event page
-+  // tells visitors tickets are sold at the gate instead of saying sales are over. Display only.
-+  gateSalesEnabled Boolean        @default(false)
-   Notification    Notification[]
- 
-   eventType EventType @default(STANDARD)
-diff --git a/src/actions/event.actions.ts b/src/actions/event.actions.ts
-index e76b54b..987457f 100644
---- a/src/actions/event.actions.ts
-+++ b/src/actions/event.actions.ts
-@@ -5,6 +5,8 @@ import { revalidatePath } from "next/cache";
- import { prisma } from "@/lib/prisma";
- import { validateAndMeasureShareImage, validateAndMeasureMobileImage, ShareImageError } from "@/lib/share-image-server";
- import { resolveEventAccess, can } from "@/lib/staff/access";
-+import { hasEventStarted } from "@/lib/event-status";
-+import { scheduleChanged, staffEventStatus, SCHEDULE_LOCKED_MESSAGE } from "@/lib/staff/event-edit-policy";
- import { auth } from "@/lib/auth";
- import { headers } from "next/headers";
- import {
-@@ -320,7 +322,9 @@ export async function createEvent(data: any): Promise<ActionResponse<any>> {
- // Type-specific updates (voting contests, invite-only) are handled by specialized actions
- export async function updateEvent(data: any): Promise<ActionResponse<any>> {
-   // Organizer-scoped staff (Manager with MANAGE_EVENTS on this event) may edit event details.
--  // They can never change ownership, and anything they submit goes to review like an organizer's edit.
-+  // They can never change ownership. A manager's small edits keep a live event live; a date change
-+  // (or a price change, in ticket.actions) sends it back to review, and none of that is possible once
-+  // the event has started.
-   let staffEditing = false;
-   let permissionCheck = await validateUserPermission();
-   if (!permissionCheck.success) {
-@@ -356,13 +360,33 @@ export async function updateEvent(data: any): Promise<ActionResponse<any>> {
-     }
- 
-     if (!isAdmin && existingEvent.userId !== userId) {
--      return {
--        success: false,
--        message: "You can only update events that you created",
--      };
-+      // Someone who is an organizer in their own right can still be a team member on another
-+      // organizer's event; the DB-backed access check decides, never anything the client sent.
-+      const session = await auth.api.getSession({ headers: await headers() });
-+      const access = session
-+        ? await resolveEventAccess({ id: session.user.id, role: session.user.role as string }, data.id)
-+        : null;
-+      if (access?.via === "STAFF" && can(access, "MANAGE_EVENTS") && access.organizerId === existingEvent.userId) {
-+        staffEditing = true;
-+      } else {
-+        return {
-+          success: false,
-+          message: "You can only update events that you created",
-+        };
-+      }
-     }
-     void staffEditing; // ownership is never taken from client input; `userId` above is the resolved organizer
- 
-+    // Team members may not move the date/time once the event has started (checked here, not just in the
-+    // form). Before the start a schedule change is allowed but sends the event back to review (below).
-+    const scheduleMoved = scheduleChanged(existingEvent, {
-+      startDateTime: data.startDateTime,
-+      endDateTime: data.endDateTime,
-+    });
-+    if (staffEditing && scheduleMoved && hasEventStarted(existingEvent)) {
-+      return { success: false, message: SCHEDULE_LOCKED_MESSAGE };
-+    }
-+
-     // Share image: undefined = leave as is, null/"" = remove, string = replace (validated server-side).
-     let shareData: { shareImageUrl: string | null; shareImageWidth: number | null; shareImageHeight: number | null } | undefined;
-     if (data.shareImageUrl === null || data.shareImageUrl === "") {
-@@ -400,6 +424,14 @@ export async function updateEvent(data: any): Promise<ActionResponse<any>> {
-     let publishedStatus: PublishedStatus;
-     if (isAdmin) {
-       publishedStatus = data.publishedStatus || "PUBLISHED";
-+    } else if (staffEditing) {
-+      // A manager's small edits (description, images, ...) keep a live event live; only a date/time
-+      // change (or a price change, handled in ticket.actions) sends it back for review.
-+      publishedStatus = staffEventStatus({
-+        existing: existingEvent.publishedStatus,
-+        requested: data.publishedStatus,
-+        scheduleChanged: scheduleMoved,
-+      }) as PublishedStatus;
-     } else {
-       publishedStatus =
-         data.publishedStatus === "DRAFT" ? "DRAFT" : "PENDING_REVIEW";
-diff --git a/src/actions/order.actions.ts b/src/actions/order.actions.ts
-index 0157af7..e6d1c72 100644
---- a/src/actions/order.actions.ts
-+++ b/src/actions/order.actions.ts
-@@ -156,7 +156,10 @@ export async function initiateOrder(
-     }
- 
-     if (new Date(event.startDateTime) < new Date()) {
--      return { success: false, message: "Cannot book tickets for past events" };
-+      return {
-+        success: false,
-+        message: "Online ticket sales closed when this event started",
-+      };
-     }
- 
-     // Validate ticket selections
-diff --git a/src/actions/scanner-settings.actions.ts b/src/actions/scanner-settings.actions.ts
-index 2ae95eb..bff9700 100644
---- a/src/actions/scanner-settings.actions.ts
-+++ b/src/actions/scanner-settings.actions.ts
-@@ -15,16 +15,16 @@ async function actorOrThrow() {
-   return { id: session.user.id, role: session.user.role as string };
- }
- 
--export async function getScannerSettings(eventId: string): Promise<Result<{ mode: 'INBUILT_ONLY' | 'UNIVERSAL'; canEdit: boolean; eventTitle: string }>> {
-+export async function getScannerSettings(eventId: string): Promise<Result<{ mode: 'INBUILT_ONLY' | 'UNIVERSAL'; canEdit: boolean; eventTitle: string; eventType: string; gateSalesEnabled: boolean }>> {
-   try {
-     const actor = await actorOrThrow();
-     const access = await resolveEventAccess(actor, eventId);
-     if (!can(access, 'SCAN_TICKETS') && !can(access, 'MANAGE_EVENTS')) throw new AccessDeniedError();
-     const [s, ev] = await Promise.all([
-       prisma.eventScannerSettings.findUnique({ where: { eventId }, select: { mode: true } }),
--      prisma.event.findUnique({ where: { id: eventId }, select: { title: true } }),
-+      prisma.event.findUnique({ where: { id: eventId }, select: { title: true, eventType: true, gateSalesEnabled: true } }),
-     ]);
--    return { success: true, data: { mode: s?.mode ?? 'INBUILT_ONLY', canEdit: access!.via === 'OWNER' || access!.via === 'ADMIN', eventTitle: ev?.title ?? '' } };
-+    return { success: true, data: { mode: s?.mode ?? 'INBUILT_ONLY', canEdit: access!.via === 'OWNER' || access!.via === 'ADMIN', eventTitle: ev?.title ?? '', eventType: ev?.eventType ?? 'STANDARD', gateSalesEnabled: ev?.gateSalesEnabled ?? false } };
-   } catch (e) {
-     return { success: false, message: e instanceof AccessDeniedError ? e.message : 'Could not load scanner settings' };
+ interface SearchParams {
+   orderId?: string;
+@@ -148,6 +150,13 @@ export default async function PaymentSuccess({
+     );
    }
-@@ -54,3 +54,30 @@ export async function saveScannerSettings(input: { eventId: string; mode: 'INBUI
-     return { success: false, message: 'Something went wrong. Please try again.' };
-   }
- }
-+
-+/**
-+ * Owner/admin only. Display-only switch: once the event has started online sales are closed either way;
-+ * when this is on, the event page tells visitors tickets are sold at the gate. Default off.
-+ */
-+export async function saveGateSales(input: { eventId: string; enabled: boolean }): Promise<Result> {
-+  try {
-+    const actor = await actorOrThrow();
-+    const v = z.object({ eventId: z.string().min(1), enabled: z.boolean() }).parse(input);
-+    await requireEventOwnerOrAdmin(actor, v.eventId);
-+    const before = await prisma.event.findUnique({ where: { id: v.eventId }, select: { slug: true, eventType: true, gateSalesEnabled: true } });
-+    if (!before) return { success: false, message: 'Event not found' };
-+    if (before.eventType !== 'STANDARD') return { success: false, message: 'Gate sales only apply to ticketed events' };
-+    await prisma.$transaction([
-+      prisma.event.update({ where: { id: v.eventId }, data: { gateSalesEnabled: v.enabled } }),
-+      prisma.auditLog.create({ data: { userId: actor.id, action: 'UPDATE', entity: 'EVENT_GATE_SALES', entityId: v.eventId, oldValues: { gateSalesEnabled: before.gateSalesEnabled }, newValues: { gateSalesEnabled: v.enabled } } }),
-+    ]);
-+    revalidatePath(`/dashboard/events/${v.eventId}/scanner-settings`);
-+    if (before.slug) revalidatePath(`/events/${before.slug}`);
-+    return { success: true, data: undefined, message: v.enabled ? 'Gate sales notice turned on' : 'Gate sales notice turned off' };
-+  } catch (e) {
-+    if (e instanceof AccessDeniedError) return { success: false, message: e.message };
-+    if (e instanceof z.ZodError) return { success: false, message: e.issues[0]?.message ?? 'Invalid input' };
-+    console.error('saveGateSales', e);
-+    return { success: false, message: 'Something went wrong. Please try again.' };
-+  }
-+}
-diff --git a/src/actions/ticket.actions.ts b/src/actions/ticket.actions.ts
-index 256f65c..736b3fa 100644
---- a/src/actions/ticket.actions.ts
-+++ b/src/actions/ticket.actions.ts
-@@ -12,6 +12,9 @@ import { aggregateOrderFinancials, resolveCommission, bpsToPercent } from "@/lib
- import { validateScan, getScannerMode } from "@/lib/scanner/validate";
- import { signScanSession, channelAllowed } from "@/lib/scanner/session";
- import { can, isOwnerOrAdmin, resolveEventAccess } from "@/lib/staff/access";
-+import { hasEventStarted } from "@/lib/event-status";
-+import { staffTicketChangeDecision } from "@/lib/staff/event-edit-policy";
-+import { createEventNotification } from "@/actions/notification.actions";
- interface TicketTypeInput {
-   name: string;
-   price: number;
-@@ -28,6 +31,8 @@ interface ActionResponse<T> {
-   success: boolean;
-   message?: string;
-   data?: T;
-+  /** True when a team member's change took a live event off the public site until it is re-approved. */
-+  sentForReview?: boolean;
-   error?: string;
-   alreadyUsed?: boolean;
- }
-@@ -629,6 +634,7 @@ const validateUserPermission = async (eventId: string) => {
-       data: {
-         userId,
-         isAdmin: true,
-+        isStaff: false,
-       },
-     };
-   }
-@@ -652,6 +658,22 @@ const validateUserPermission = async (eventId: string) => {
-       data: {
-         userId,
-         isAdmin: false,
-+        isStaff: false,
-+      },
-+    };
-+  }
-+
-+  // Team member: a Manager with MANAGE_EVENTS on this event (DB-checked). Their changes are limited by
-+  // staffTicketChangeDecision: prices / ticket types are locked once the event starts, and changing them
-+  // before then sends a live event back to review.
-+  const access = await resolveEventAccess({ id: userId, role: role as string }, eventId);
-+  if (access?.via === "STAFF" && can(access, "MANAGE_EVENTS")) {
-+    return {
-+      success: true,
-+      data: {
-+        userId,
-+        isAdmin: false,
-+        isStaff: true,
-       },
-     };
-   }
-@@ -662,6 +684,17 @@ const validateUserPermission = async (eventId: string) => {
-   };
- };
  
-+// Takes a live event off the public site until an admin re-approves it. Returns whether it did.
-+async function sendEventBackToReview(eventId: string): Promise<boolean> {
-+  const r = await prisma.event.updateMany({
-+    where: { id: eventId, publishedStatus: "PUBLISHED" },
-+    data: { publishedStatus: "PENDING_REVIEW" },
++  const processing = ticketsStillProcessing({
++    paymentStatus: order.paymentStatus,
++    quantity: order.quantity,
++    ticketCount: order.tickets.length,
 +  });
-+  if (r.count === 0) return false;
-+  await createEventNotification(eventId, "EVENT_SUBMITTED");
-+  return true;
-+}
++  const ticketTotal = order.quantity;
 +
- export async function getTicketTypesByEvent(
-   eventId: string,
- ): Promise<ActionResponse<any[]>> {
-@@ -740,6 +773,13 @@ export async function createTicketType(
-       };
-     }
- 
-+    let needsReview = false;
-+    if (permissionCheck.data?.isStaff) {
-+      const decision = staffTicketChangeDecision(hasEventStarted(event), { kind: "create" });
-+      if (!decision.allowed) return { success: false, message: decision.message };
-+      needsReview = decision.needsReview;
-+    }
-+
-     // Create new ticket type
-     const newTicketType = await prisma.ticketType.create({
-       data: {
-@@ -751,6 +791,8 @@ export async function createTicketType(
-       },
-     });
- 
-+    const sentForReview = needsReview ? await sendEventBackToReview(data.eventId) : false;
-+
-     revalidatePath(`/admin/events/${data.eventId}`);
-     revalidatePath(`/dashboard/events/${data.eventId}`);
-     revalidatePath(`/events/${data.eventId}`);
-@@ -759,6 +801,7 @@ export async function createTicketType(
-       success: true,
-       message: "Ticket type created successfully",
-       data: newTicketType,
-+      sentForReview,
-     };
-   } catch (error) {
-     console.error("Error creating ticket type:", error);
-@@ -798,6 +841,14 @@ export async function updateTicketType(
-       };
-     }
- 
-+    let needsReview = false;
-+    if (permissionCheck.data?.isStaff) {
-+      const priceChanged = Math.abs(Number(ticketType.price) - Number(data.price)) > 0.001;
-+      const decision = staffTicketChangeDecision(hasEventStarted(ticketType.event), { kind: "update", priceChanged });
-+      if (!decision.allowed) return { success: false, message: decision.message, data: null };
-+      needsReview = decision.needsReview;
-+    }
-+
-     // Update ticket type
-     const updatedTicketType = await prisma.ticketType.update({
-       where: { id: data.id },
-@@ -813,6 +864,8 @@ export async function updateTicketType(
-       },
-     });
- 
-+    const sentForReview = needsReview ? await sendEventBackToReview(ticketType.eventId) : false;
-+
-     revalidatePath(`/admin/events/${ticketType.eventId}`);
-     revalidatePath(`/dashboard/events/${ticketType.eventId}`);
-     revalidatePath(`/events/${ticketType.eventId}`);
-@@ -821,6 +874,7 @@ export async function updateTicketType(
-       success: true,
-       message: "Ticket type updated successfully",
-       data: updatedTicketType,
-+      sentForReview,
-     };
-   } catch (error) {
-     console.error("Error updating ticket type:", error);
-@@ -869,11 +923,20 @@ export async function deleteTicketType(
-       };
-     }
- 
-+    let needsReview = false;
-+    if (permissionCheck.data?.isStaff) {
-+      const decision = staffTicketChangeDecision(hasEventStarted(ticketType.event), { kind: "delete" });
-+      if (!decision.allowed) return { success: false, message: decision.message, data: null };
-+      needsReview = decision.needsReview;
-+    }
-+
-     // Delete ticket type
-     await prisma.ticketType.delete({
-       where: { id },
-     });
- 
-+    const sentForReview = needsReview ? await sendEventBackToReview(ticketType.eventId) : false;
-+
-     revalidatePath(`/admin/events/${ticketType.eventId}`);
-     revalidatePath(`/dashboard/events/${ticketType.eventId}`);
-     revalidatePath(`/events/${ticketType.eventId}`);
-@@ -881,6 +944,7 @@ export async function deleteTicketType(
-     return {
-       success: true,
-       message: "Ticket type deleted successfully",
-+      sentForReview,
-     };
-   } catch (error) {
-     console.error("Error deleting ticket type:", error);
-diff --git a/src/app/(root)/events/[slug]/page.tsx b/src/app/(root)/events/[slug]/page.tsx
-index d5ee1e8..a8782ba 100644
---- a/src/app/(root)/events/[slug]/page.tsx
-+++ b/src/app/(root)/events/[slug]/page.tsx
-@@ -149,6 +149,13 @@ export default async function EventPage({ params }: EventPageProps) {
- 
-   const isEventPast = new Date(event.endDateTime) < new Date();
-   const isVotingContest = event.eventType === EventType.VOTING_CONTEST;
-+  // Organizer opt-in: from the start until the end, tell visitors tickets are sold at the gate
-+  // (even if online stock is gone, which is when the notice matters most).
-+  const showGateSales =
-+    !isVotingContest &&
-+    !isEventPast &&
-+    !!event.gateSalesEnabled &&
-+    new Date(event.startDateTime) <= new Date();
- 
-   // For voting contests, check if voting period is active
-   const isVotingActive =
-@@ -850,7 +857,9 @@ export default async function EventPage({ params }: EventPageProps) {
-             </Card>
- 
-             {/* Ticket Booking for Standard Events */}
--            {!isVotingContest && !isEventPast && availableTickets > 0 && (
-+            {!isVotingContest &&
-+              !isEventPast &&
-+              (availableTickets > 0 || showGateSales) && (
-               <EventTicketBooking
-                 event={event}
-                 ticketTypes={event.ticketTypes || []}
-@@ -892,7 +901,7 @@ export default async function EventPage({ params }: EventPageProps) {
-               </Card>
-             )}
- 
--            {!isVotingContest && !isEventPast && availableTickets === 0 && (
-+            {!isVotingContest && !isEventPast && availableTickets === 0 && !showGateSales && (
-               <Card>
-                 <CardContent className="p-6 text-center">
-                   <Users className="h-12 w-12 text-muted-foreground mx-auto mb-4" />
-diff --git a/src/app/dashboard/events/[id]/edit/page.tsx b/src/app/dashboard/events/[id]/edit/page.tsx
-index db71e59..438ebaa 100644
---- a/src/app/dashboard/events/[id]/edit/page.tsx
-+++ b/src/app/dashboard/events/[id]/edit/page.tsx
-@@ -4,6 +4,7 @@ import { EditEventForm } from '@/components/events/edit-event-form';
- import { getEventById } from '@/actions/event.actions';
- import { getServerSideAuth } from '@/lib/auth-server';
- import { can, resolveEventAccess } from '@/lib/staff/access';
-+import { hasEventStarted } from '@/lib/event-status';
- 
- interface OrganizerEditEventPageProps {
-   params: Promise<{
-@@ -75,6 +76,7 @@ export default async function OrganizerEditEventPage({
-         isEditing={true}
-         userRole={session.user.role}
-         userSubRole={session.user.subRole}
-+        staffLocked={isTeamEditor && hasEventStarted(event)}
-       />
-     </DashboardLayout>
-   );
-diff --git a/src/app/dashboard/events/[id]/scanner-settings/page.tsx b/src/app/dashboard/events/[id]/scanner-settings/page.tsx
-index eb2a90a..0f9d8b1 100644
---- a/src/app/dashboard/events/[id]/scanner-settings/page.tsx
-+++ b/src/app/dashboard/events/[id]/scanner-settings/page.tsx
-@@ -3,6 +3,7 @@ import { DashboardLayout } from '@/components/layout/dashboard-layout';
- import { getServerSideAuth } from '@/lib/auth-server';
- import { getScannerSettings } from '@/actions/scanner-settings.actions';
- import { ScannerModeForm } from '@/components/dashboard/scanner/scanner-mode-form';
-+import { GateSalesForm } from '@/components/dashboard/scanner/gate-sales-form';
- 
- export const dynamic = 'force-dynamic';
- 
-@@ -15,8 +16,9 @@ export default async function ScannerSettingsPage({ params }: { params: Promise<
-   return (
-     <DashboardLayout session={session}>
-       <div className="space-y-4">
--        <div><h1 className="text-2xl font-bold">Scanner settings</h1><p className="text-muted-foreground">{r.data.eventTitle}</p></div>
-+        <div><h1 className="text-2xl font-bold">Scanner &amp; gate settings</h1><p className="text-muted-foreground">{r.data.eventTitle}</p></div>
-         <ScannerModeForm eventId={id} initialMode={r.data.mode} canEdit={r.data.canEdit} />
-+        {r.data.eventType === 'STANDARD' && <GateSalesForm eventId={id} initialEnabled={r.data.gateSalesEnabled} canEdit={r.data.canEdit} />}
-       </div>
-     </DashboardLayout>
-   );
-diff --git a/src/components/dashboard/scanner/gate-sales-form.tsx b/src/components/dashboard/scanner/gate-sales-form.tsx
-new file mode 100644
-index 0000000..36a4265
---- /dev/null
-+++ b/src/components/dashboard/scanner/gate-sales-form.tsx
-@@ -0,0 +1,44 @@
-+'use client';
-+
-+import { useState, useTransition } from 'react';
-+import { toast } from 'sonner';
-+import { Loader2 } from 'lucide-react';
-+import { Button } from '@/components/ui/button';
-+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-+import { Label } from '@/components/ui/label';
-+import { Switch } from '@/components/ui/switch';
-+import { saveGateSales } from '@/actions/scanner-settings.actions';
-+
-+export function GateSalesForm({ eventId, initialEnabled, canEdit }: { eventId: string; initialEnabled: boolean; canEdit: boolean }) {
-+  const [enabled, setEnabled] = useState(initialEnabled);
-+  const [saved, setSaved] = useState(initialEnabled);
-+  const [pending, start] = useTransition();
-+  return (
-+    <Card>
-+      <CardHeader>
-+        <CardTitle>Buy tickets at the gate</CardTitle>
-+        <CardDescription>
-+          Online ticket sales always close when the event starts. Turn this on to show visitors a
-+          &ldquo;tickets are available at the gate&rdquo; notice on the event page from that moment until the event ends.
-+          It is off by default, in which case the page simply says online sales have closed.
-+        </CardDescription>
-+      </CardHeader>
-+      <CardContent className="space-y-4">
-+        <div className="flex items-center gap-3">
-+          <Switch id="gate-sales" checked={enabled} onCheckedChange={setEnabled} disabled={!canEdit || pending} />
-+          <Label htmlFor="gate-sales" className="cursor-pointer">Show &ldquo;buy at the gate&rdquo; once the event has started</Label>
-+        </div>
-+        <p className="text-xs text-muted-foreground">
-+          This only changes what the page says. To actually sell at the door, generate physical tickets for your team
-+          to hand out &mdash; they can be generated until the event ends.
-+        </p>
-+        {canEdit ? (
-+          <Button disabled={pending || enabled === saved} onClick={() => start(async () => {
-+            const r = await saveGateSales({ eventId, enabled });
-+            if (r.success) { setSaved(enabled); toast.success(r.message ?? 'Saved'); } else toast.error(r.message);
-+          })}>{pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Save</Button>
-+        ) : <p className="text-sm text-muted-foreground">Only the event owner can change this.</p>}
-+      </CardContent>
-+    </Card>
-+  );
-+}
-diff --git a/src/components/events/clientside/event-ticket-booking.tsx b/src/components/events/clientside/event-ticket-booking.tsx
-index d0bfb3b..13f52f7 100644
---- a/src/components/events/clientside/event-ticket-booking.tsx
-+++ b/src/components/events/clientside/event-ticket-booking.tsx
-@@ -47,6 +47,8 @@ interface EventTicketBookingProps {
-     endDateTime?: string;
-     slug: string;
-     attendeeLimit?: number;
-+    // Organizer opt-in: after the start, say tickets are sold at the gate instead of "sales closed".
-+    gateSalesEnabled?: boolean;
-     venue?: {
-       name: string;
-       city?: {
-@@ -286,13 +288,35 @@ export function EventTicketBooking({
-   const isEventFull =
-     event.attendeeLimit && currentAttendees >= event.attendeeLimit;
- 
-+  // The page only renders this card until the event ends, so "past" here means "started": online sales
-+  // are closed, and the organizer can opt in to telling visitors tickets are sold at the gate.
-   if (isEventPast) {
-+    const ended = !!event.endDateTime && new Date(event.endDateTime).getTime() < Date.now();
-+    if (event.gateSalesEnabled && !ended) {
-+      return (
-+        <Card className="sticky top-6">
-+          <CardHeader>
-+            <CardTitle className="flex items-center gap-2">
-+              <Ticket className="h-5 w-5" />
-+              Tickets at the gate
-+            </CardTitle>
-+          </CardHeader>
-+          <CardContent>
-+            <p className="text-sm text-muted-foreground">
-+              This event is under way. Online sales have closed, but tickets are available to buy at the gate.
-+            </p>
-+          </CardContent>
-+        </Card>
-+      );
-+    }
-     return (
-       <Card className="sticky top-6">
-         <CardContent className="p-6">
-           <Alert>
-             <AlertCircle className="h-4 w-4" />
--            <AlertDescription>This event has already ended.</AlertDescription>
-+            <AlertDescription>
-+              {ended ? 'This event has already ended.' : 'This event has started, so online ticket sales have closed.'}
-+            </AlertDescription>
-           </Alert>
-         </CardContent>
-       </Card>
-diff --git a/src/components/events/edit-event-form.tsx b/src/components/events/edit-event-form.tsx
-index 64dec24..e28bc44 100644
---- a/src/components/events/edit-event-form.tsx
-+++ b/src/components/events/edit-event-form.tsx
-@@ -120,6 +120,8 @@ interface EditEventFormProps {
-   isEditing?: boolean;
-   userRole?: string;
-   userSubRole?: string;
-+  /** Team member editing an event that has already started: date/time, prices and ticket types are read-only. */
-+  staffLocked?: boolean;
- }
- 
- export function EditEventForm({
-@@ -127,6 +129,7 @@ export function EditEventForm({
-   isEditing = true,
-   userRole = "USER",
-   userSubRole = "ORDINARY",
-+  staffLocked = false,
- }: EditEventFormProps) {
-   const eventData = initialData;
-   const router = useRouter();
-@@ -542,14 +545,22 @@ export function EditEventForm({
-           }
-         }
- 
--        // Handle standard event ticket types
-+        // Handle standard event ticket types. Each action reports success/failure (a team member can be
-+        // refused, e.g. prices are locked once the event starts), so surface that instead of ignoring it.
-+        const ticketProblems: string[] = [];
-+        let ticketsSentForReview = false;
-+        const track = (r: { success: boolean; message?: string; sentForReview?: boolean } | undefined) => {
-+          if (!r) return;
-+          if (!r.success) ticketProblems.push(r.message || "A ticket change was not saved.");
-+          else if (r.sentForReview) ticketsSentForReview = true;
-+        };
-         if (isStandardEvent) {
-           try {
-             // Delete removed ticket types
-             for (const deletedId of deletedTicketTypes) {
-               if (!deletedId.startsWith("temp-")) {
-                 console.log("Deleting ticket type:", deletedId);
--                await deleteTicketType(deletedId);
-+                track(await deleteTicketType(deletedId));
-               }
-             }
- 
-@@ -560,7 +571,7 @@ export function EditEventForm({
-               if (ticketType.id && !ticketType.id.startsWith("temp-")) {
-                 // Update existing
-                 console.log("Updating ticket type:", ticketType.id);
--                await updateTicketType({
-+                track(await updateTicketType({
-                   id: ticketType.id,
-                   eventId,
-                   name: ticketType.name,
-@@ -570,17 +581,17 @@ export function EditEventForm({
-                   ...(ticketType.physicalQuantity !== ticketType.physicalQuantityOriginal
-                     ? { physicalQuantity: parseInt((ticketType.physicalQuantity ?? 0).toString(), 10) }
-                     : {}),
--                });
-+                }));
-               } else {
-                 // Create new
-                 console.log("Creating new ticket type");
--                await createTicketType({
-+                track(await createTicketType({
-                   eventId,
-                   name: ticketType.name,
-                   price: parseFloat(ticketType.price.toString()),
-                   quantity: parseInt(ticketType.quantity.toString(), 10),
-                   physicalQuantity: parseInt((ticketType.physicalQuantity ?? 0).toString(), 10),
--                });
-+                }));
-               }
-             }
-           } catch (ticketError) {
-@@ -589,7 +600,18 @@ export function EditEventForm({
-           }
-         }
- 
--        toast.success(result.message || "Event updated successfully");
-+        if (ticketProblems.length > 0) {
-+          toast.error(
-+            `Event details were saved, but some ticket changes were not: ${Array.from(new Set(ticketProblems)).join(" ")}`,
-+          );
-+        } else {
-+          toast.success(result.message || "Event updated successfully");
-+        }
-+        if (ticketsSentForReview) {
-+          toast.info(
-+            "Ticket prices or ticket types changed, so this event is back in review and hidden from the public site until it is approved.",
-+          );
-+        }
-         const redirectPath =
-           userRole === "ADMIN" && ["STAFF", "SUPER_ADMIN"].includes(userSubRole)
-             ? "/admin/dashboard/events"
-@@ -637,6 +659,7 @@ export function EditEventForm({
-         return (
-           <EventSchedule
-             formData={formData}
-+            lockSchedule={staffLocked}
-             updateFormData={updateFormData}
-             onNext={handleNext}
-             onPrevious={handlePrevious}
-@@ -674,6 +697,7 @@ export function EditEventForm({
-           return (
-             <EventTickets
-               formData={formData}
-+              lockPricing={staffLocked}
-               ticketTypes={ticketTypes}
-               setTicketTypes={(tickets, deleted) =>
-                 handleTicketTypeChange(tickets, deleted)
-diff --git a/src/components/events/event-schedule.tsx b/src/components/events/event-schedule.tsx
-index 3dbdfef..2feb268 100644
---- a/src/components/events/event-schedule.tsx
-+++ b/src/components/events/event-schedule.tsx
-@@ -68,6 +68,8 @@ type FormValues = z.infer<typeof formSchema>;
- 
- interface EventScheduleProps {
-   formData: any;
-+  /** Team member editing after the event started: start and end cannot change. */
-+  lockSchedule?: boolean;
-   updateFormData: (data: Partial<FormValues>) => void;
-   onNext: () => void;
-   onPrevious: () => void;
-@@ -75,6 +77,7 @@ interface EventScheduleProps {
- 
- export function EventSchedule({
-   formData,
-+  lockSchedule = false,
-   updateFormData,
-   onNext,
-   onPrevious,
-@@ -195,6 +198,11 @@ export function EventSchedule({
- 
-       <Form {...form}>
-         <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
-+          {lockSchedule && (
-+            <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
-+              This event has started, so its date and time are locked. Only the event owner can change them.
-+            </p>
-+          )}
-           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-             {/* Start Date and Time */}
-             <div className="space-y-4">
-@@ -207,6 +215,7 @@ export function EventSchedule({
-                     <DatePicker
-                       date={field.value}
-                       onSelect={handleStartDateChange}
-+                      disabled={lockSchedule}
-                     />
-                     <FormDescription>
-                       The date when your event starts.
-@@ -225,6 +234,7 @@ export function EventSchedule({
-                     <FormControl>
-                       <Input
-                         type="time"
-+                        disabled={lockSchedule}
-                         value={safeFormat(field.value, 'HH:mm')}
-                         onChange={(e) => {
-                           // Empty/partial value while typing -> ignore, keep last valid date
-@@ -268,6 +278,7 @@ export function EventSchedule({
-                     <DatePicker
-                       date={field.value}
-                       onSelect={handleEndDateChange}
-+                      disabled={lockSchedule}
-                     />
-                     <FormDescription>
-                       The date when your event ends.
-@@ -286,6 +297,7 @@ export function EventSchedule({
-                     <FormControl>
-                       <Input
-                         type="time"
-+                        disabled={lockSchedule}
-                         value={safeFormat(field.value, 'HH:mm')}
-                         onChange={(e) => {
-                           const newEnd = applyTimeString(
-diff --git a/src/components/events/event-tickets.tsx b/src/components/events/event-tickets.tsx
-index 86f7c97..5780a7b 100644
---- a/src/components/events/event-tickets.tsx
-+++ b/src/components/events/event-tickets.tsx
-@@ -76,6 +76,8 @@ interface EventTicketsProps {
-   onNext: () => void;
-   onPrevious: () => void;
-   isEditMode?: boolean;
-+  /** Team member editing after the event started: prices and the set of ticket types cannot change. */
-+  lockPricing?: boolean;
- }
- 
- export function EventTickets({
-@@ -85,6 +87,7 @@ export function EventTickets({
-   onNext,
-   onPrevious,
-   isEditMode = false,
-+  lockPricing = false,
- }: EventTicketsProps) {
-   const [isDialogOpen, setIsDialogOpen] = useState(false);
-   const [isEditMode_Dialog, setIsEditMode_Dialog] = useState(false);
-@@ -346,6 +349,13 @@ export function EventTickets({
+   const formatCurrency = (amount: number) => {
+     return new Intl.NumberFormat('en-NG', {
+       style: 'currency',
+@@ -171,11 +180,38 @@ export default async function PaymentSuccess({
+         </div>
+         <h1 className="text-3xl font-bold mb-2">Payment Successful! 🎉</h1>
+         <p className="text-lg text-muted-foreground">
+-          Your tickets have been confirmed
++          {processing
++            ? 'Your payment was received. We are preparing your tickets.'
++            : 'Your tickets have been confirmed'}
          </p>
        </div>
  
-+      {lockPricing && (
-+        <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
-+          This event has started. Ticket prices are locked, and ticket types cannot be added or removed &mdash; only the
-+          event owner can do that. You can still change names and quantities.
-+        </p>
++      {processing && (
++        <Alert className="border-amber-300 bg-amber-50 mb-6" role="status">
++          <Clock className="h-5 w-5 text-amber-600" />
++          <AlertDescription className="text-amber-900 ml-2 space-y-1">
++            <p className="font-semibold">
++              {isLargeOrder(ticketTotal)
++                ? `Creating your ${ticketTotal} tickets. This can take a few minutes.`
++                : 'Your tickets are being created.'}
++            </p>
++            <p className="text-sm">
++              <strong>Please do not pay again.</strong> You have already paid and
++              your tickets will be issued and emailed to you. This page updates by
++              itself; you can also close it and check your email in a few minutes.
++              Order reference: <span className="font-mono">{order.id.slice(-8)}</span>
++            </p>
++            <p className="text-sm">
++              If nothing arrives within 30 minutes, contact support with that
++              reference and we will issue them straight away.
++            </p>
++          </AlertDescription>
++        </Alert>
 +      )}
++      {processing && <AutoRefresh />}
 +
-       {/* Ticket types list */}
-       <div className="space-y-4">
-         {ticketTypes.length === 0 ? (
-@@ -441,9 +451,9 @@ export function EventTickets({
-                     <Button
-                       variant="destructive"
-                       size="sm"
--                      disabled={!canDelete}
-+                      disabled={!canDelete || lockPricing}
-                       onClick={() => {
--                        if (canDelete) {
-+                        if (canDelete && !lockPricing) {
-                           setDeleteIndex(index);
-                           setIsDeleteDialogOpen(true);
-                         } else {
-@@ -469,6 +479,7 @@ export function EventTickets({
-             setIsDialogOpen(true);
-           }}
-           className="mt-4"
-+          disabled={lockPricing}
-         >
-           <Plus className="h-4 w-4 mr-1" />
-           Add Ticket Type
-@@ -549,13 +560,15 @@ export function EventTickets({
-                         step="0.01"
-                         placeholder="e.g., 1000"
-                         {...field}
--                        disabled={formData.isFree}
-+                        disabled={formData.isFree || (lockPricing && isEditMode_Dialog)}
-                       />
-                     </FormControl>
-                     <FormDescription>
-                       {formData.isFree
-                         ? 'This is a free event, so the price is set to 0.'
--                        : isEditMode_Dialog &&
-+                        : lockPricing
-+                          ? 'Prices are locked now that the event has started.'
-+                          : isEditMode_Dialog &&
-                             editIndex !== null &&
-                             ticketTypes[editIndex]?.soldCount > 0
-                           ? 'Price changes will only affect new ticket purchases.'
-diff --git a/src/lib/event-status.ts b/src/lib/event-status.ts
-index a1f4e58..7ddf8ee 100644
---- a/src/lib/event-status.ts
-+++ b/src/lib/event-status.ts
-@@ -20,3 +20,8 @@ export function eventEndInstant(e: EventTimes): Date {
- export function hasEventEnded(e: EventTimes, now: Date = new Date()): boolean {
-   return now.getTime() > eventEndInstant(e).getTime();
- }
-+
-+/** True from the moment the event starts (inclusive). Online sales and staff schedule/price edits key off this. */
-+export function hasEventStarted(e: Pick<EventTimes, 'startDateTime'>, now: Date = new Date()): boolean {
-+  return now.getTime() >= new Date(e.startDateTime).getTime();
-+}
-diff --git a/src/lib/staff/event-edit-policy.ts b/src/lib/staff/event-edit-policy.ts
-new file mode 100644
-index 0000000..beef939
---- /dev/null
-+++ b/src/lib/staff/event-edit-policy.ts
-@@ -0,0 +1,65 @@
-+// Rules for what a team member (staff Manager) may change on an event they do not own.
-+// Pure functions so the server actions, the edit page and the tests all share one definition.
-+//
-+//  * Small edits (description, images, venue text, ...) never take a published event offline.
-+//  * Changing the date/time, or ticket prices / the set of ticket types, sends it back to review.
-+//  * Once the event has started, staff cannot change the date/time, prices or ticket types at all.
-+//
-+// Organizers and admins are not governed by this module.
-+
-+export const SCHEDULE_LOCKED_MESSAGE =
-+  'This event has started, so only the organizer can change its date or time.';
-+export const PRICING_LOCKED_MESSAGE =
-+  'This event has started, so only the organizer can change ticket prices or add or remove ticket types.';
-+
-+type DateLike = Date | string | number | null | undefined;
-+
-+// Compared to the minute: the edit form works in minutes, and a stored value with seconds must not
-+// count as "changed" just because it round-tripped through a time picker.
-+const minute = (d: DateLike): number | null => {
-+  if (d === null || d === undefined || d === '') return null;
-+  const t = new Date(d).getTime();
-+  return Number.isNaN(t) ? null : Math.floor(t / 60_000);
-+};
-+
-+/** True when a submitted start or end differs from what is stored. A field that is not submitted is unchanged. */
-+export function scheduleChanged(
-+  existing: { startDateTime: DateLike; endDateTime: DateLike },
-+  next: { startDateTime?: DateLike; endDateTime?: DateLike },
-+): boolean {
-+  const differs = (a: DateLike, b: DateLike) => {
-+    if (b === undefined) return false;
-+    return minute(a) !== minute(b);
-+  };
-+  return differs(existing.startDateTime, next.startDateTime) || differs(existing.endDateTime, next.endDateTime);
-+}
-+
-+export type StaffEventStatus = 'PUBLISHED' | 'PENDING_REVIEW' | 'DRAFT';
-+
-+/** Publish status after a staff save of the event details. */
-+export function staffEventStatus(p: {
-+  existing: string;
-+  requested?: string | null;
-+  scheduleChanged: boolean;
-+}): StaffEventStatus {
-+  if (p.requested === 'DRAFT') return 'DRAFT';
-+  if (p.existing === 'PUBLISHED' && !p.scheduleChanged) return 'PUBLISHED';
-+  return 'PENDING_REVIEW';
-+}
-+
-+export type StaffTicketChange =
-+  | { kind: 'create' }
-+  | { kind: 'delete' }
-+  | { kind: 'update'; priceChanged: boolean };
-+
-+export type StaffTicketDecision =
-+  | { allowed: true; needsReview: boolean }
-+  | { allowed: false; message: string };
-+
-+/** Whether a staff member may make this ticket-type change now, and whether it sends the event back to review. */
-+export function staffTicketChangeDecision(started: boolean, change: StaffTicketChange): StaffTicketDecision {
-+  const touchesPricing = change.kind !== 'update' || change.priceChanged;
-+  if (!touchesPricing) return { allowed: true, needsReview: false }; // name / quantity only
-+  if (started) return { allowed: false, message: PRICING_LOCKED_MESSAGE };
-+  return { allowed: true, needsReview: true };
-+}
-diff --git a/tests/gate-sales-booking.test.ts b/tests/gate-sales-booking.test.ts
-new file mode 100644
-index 0000000..2530860
---- /dev/null
-+++ b/tests/gate-sales-booking.test.ts
-@@ -0,0 +1,52 @@
-+// The booking card after the event has started: closed (default) vs "buy at the gate" (organizer opt-in).
-+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-+import { createElement } from 'react';
-+import { renderToStaticMarkup } from 'react-dom/server';
-+
-+vi.mock('@/actions/order.actions', () => ({ initiateOrder: vi.fn() }));
-+vi.mock('@/lib/auth-client', () => ({ useSession: () => ({ data: null, refetch: vi.fn() }) }));
-+vi.mock('@/components/auth/auth-modal', () => ({ AuthModal: () => null }));
-+
-+import { EventTicketBooking } from '@/components/events/clientside/event-ticket-booking';
-+
-+const NOW = new Date('2026-12-20T20:00:00Z');
-+const ticketTypes = [{ id: 't1', name: 'Regular', price: 5000, quantity: 10 }] as never;
-+
-+const card = (over: Record<string, unknown>) =>
-+  renderToStaticMarkup(
-+    createElement(EventTicketBooking, {
-+      event: { id: 'e1', title: 'Show', isFree: false, slug: 'show', startDateTime: '2026-12-20T18:00:00Z', endDateTime: '2026-12-20T23:00:00Z', ...over },
-+      ticketTypes,
-+    } as never),
-+  );
-+
-+describe('booking card once the event has started', () => {
-+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(NOW); });
-+  afterEach(() => vi.useRealTimers());
-+
-+  it('default (opt-in off): says online sales have closed, not "ended", and offers no purchase UI', () => {
-+    const html = card({});
-+    expect(html).toContain('online ticket sales have closed');
-+    expect(html).not.toContain('already ended');
-+    expect(html).not.toContain('gate');
-+  });
-+
-+  it('opt-in on, event under way: tells visitors tickets are sold at the gate', () => {
-+    const html = card({ gateSalesEnabled: true });
-+    expect(html).toContain('Tickets at the gate');
-+    expect(html).toContain('available to buy at the gate');
-+  });
-+
-+  it('opt-in on but the event has ended: no gate notice, says it ended', () => {
-+    const html = card({ gateSalesEnabled: true, endDateTime: '2026-12-20T19:00:00Z' });
-+    expect(html).toContain('already ended');
-+    expect(html).not.toContain('Tickets at the gate');
-+  });
-+
-+  it('before the start: the normal purchase card, no closed/gate messaging, whatever the opt-in', () => {
-+    const html = card({ gateSalesEnabled: true, startDateTime: '2026-12-21T18:00:00Z', endDateTime: '2026-12-21T23:00:00Z' });
-+    expect(html).not.toContain('Tickets at the gate');
-+    expect(html).not.toContain('online ticket sales have closed');
-+    expect(html).toContain('Regular');
-+  });
-+});
-diff --git a/tests/staff-event-edit-policy.test.ts b/tests/staff-event-edit-policy.test.ts
-new file mode 100644
-index 0000000..d37c1d4
---- /dev/null
-+++ b/tests/staff-event-edit-policy.test.ts
-@@ -0,0 +1,73 @@
-+import { describe, it, expect } from 'vitest';
-+import { hasEventStarted } from '@/lib/event-status';
-+import {
-+  scheduleChanged,
-+  staffEventStatus,
-+  staffTicketChangeDecision,
-+  PRICING_LOCKED_MESSAGE,
-+} from '@/lib/staff/event-edit-policy';
-+
-+const T = new Date('2026-12-20T18:00:00.000Z');
-+const END = new Date('2026-12-20T23:00:00.000Z');
-+
-+describe('hasEventStarted', () => {
-+  it('is false before, true at and after the start', () => {
-+    expect(hasEventStarted({ startDateTime: T }, new Date(T.getTime() - 1))).toBe(false);
-+    expect(hasEventStarted({ startDateTime: T }, T)).toBe(true);
-+    expect(hasEventStarted({ startDateTime: T.toISOString() }, new Date(T.getTime() + 1))).toBe(true);
-+  });
-+});
-+
-+describe('scheduleChanged', () => {
-+  const existing = { startDateTime: new Date('2026-12-20T18:00:30.000Z'), endDateTime: END };
-+  it('ignores seconds/milliseconds and string vs Date', () => {
-+    expect(scheduleChanged(existing, { startDateTime: T, endDateTime: END.toISOString() })).toBe(false);
-+  });
-+  it('treats an omitted field as unchanged', () => {
-+    expect(scheduleChanged(existing, {})).toBe(false);
-+    expect(scheduleChanged(existing, { startDateTime: undefined, endDateTime: undefined })).toBe(false);
-+  });
-+  it('detects a start or end moved by a minute or more', () => {
-+    expect(scheduleChanged(existing, { startDateTime: new Date(T.getTime() + 60_000) })).toBe(true);
-+    expect(scheduleChanged(existing, { endDateTime: new Date(END.getTime() - 3_600_000) })).toBe(true);
-+  });
-+  it('treats an unparseable submitted value as a change (never silently equal)', () => {
-+    expect(scheduleChanged(existing, { startDateTime: 'not a date' })).toBe(true);
-+  });
-+});
-+
-+describe('staffEventStatus', () => {
-+  it('keeps a published event published for a small edit', () => {
-+    expect(staffEventStatus({ existing: 'PUBLISHED', requested: 'PUBLISHED', scheduleChanged: false })).toBe('PUBLISHED');
-+    expect(staffEventStatus({ existing: 'PUBLISHED', requested: undefined, scheduleChanged: false })).toBe('PUBLISHED');
-+  });
-+  it('sends a published event back to review when the schedule changes', () => {
-+    expect(staffEventStatus({ existing: 'PUBLISHED', requested: 'PUBLISHED', scheduleChanged: true })).toBe('PENDING_REVIEW');
-+  });
-+  it('never publishes something that was not already published', () => {
-+    expect(staffEventStatus({ existing: 'DRAFT', requested: 'PUBLISHED', scheduleChanged: false })).toBe('PENDING_REVIEW');
-+    expect(staffEventStatus({ existing: 'PENDING_REVIEW', requested: 'PUBLISHED', scheduleChanged: false })).toBe('PENDING_REVIEW');
-+    expect(staffEventStatus({ existing: 'REJECTED', requested: 'PUBLISHED', scheduleChanged: false })).toBe('PENDING_REVIEW');
-+  });
-+  it('honours an explicit draft request', () => {
-+    expect(staffEventStatus({ existing: 'PUBLISHED', requested: 'DRAFT', scheduleChanged: false })).toBe('DRAFT');
-+  });
-+});
-+
-+describe('staffTicketChangeDecision', () => {
-+  it('lets staff edit name/quantity any time without review', () => {
-+    for (const started of [false, true]) {
-+      expect(staffTicketChangeDecision(started, { kind: 'update', priceChanged: false })).toEqual({ allowed: true, needsReview: false });
+       {/* Email Confirmation Alert */}
++      {!processing && (
+       <Alert className="border-green-200 bg-green-50 mb-6">
+         <Mail className="h-5 w-5 text-green-600" />
+         <AlertDescription className="text-green-800 ml-2">
+@@ -191,8 +227,17 @@ export default async function PaymentSuccess({
+               Please check your inbox and spam folder.
+             </>
+           )}
++          {isLargeOrder(order.tickets.length) && (
++            <>
++              {' '}
++              Because this is a large order, they arrive as{' '}
++              {emailPartsFor(order.tickets.length)} separate emails (up to 10
++              tickets each); it can take a few minutes for all of them to appear.
++            </>
++          )}
+         </AlertDescription>
+       </Alert>
++      )}
+ 
+       {/* Order Summary Card */}
+       <Card className="mb-6">
+diff --git a/src/app/api/payment/callback/route.ts b/src/app/api/payment/callback/route.ts
+index 610d39b..e5e97a7 100644
+--- a/src/app/api/payment/callback/route.ts
++++ b/src/app/api/payment/callback/route.ts
+@@ -158,6 +158,13 @@ export async function GET(request: NextRequest) {
+ 
+       if (!result.success) {
+         console.error(`❌ Failed to complete order:`, result.message);
++        // Paid but not finished yet (e.g. a slow database): do not show the buyer an error. The webhook retry
++        // or an admin finishes the order, and the success page shows a "tickets are being prepared" state.
++        if (result.retryable) {
++          throw Object.assign(new Error(result.message || 'Order is still processing'), {
++            retryableOrder: { orderId: order.id, isGuest: isGuestPurchase, guestEmail },
++          });
++        }
+         throw new Error(result.message || 'Order completion failed');
+       }
+ 
+@@ -189,6 +196,17 @@ export async function GET(request: NextRequest) {
+     return NextResponse.redirect(successUrl.toString());
+   } catch (error) {
+     console.error('❌ Payment callback error:', error);
++    const pending = (error as { retryableOrder?: { orderId: string; isGuest?: boolean; guestEmail?: string } })
++      ?.retryableOrder;
++    if (pending) {
++      const u = new URL(`${process.env.NEXT_PUBLIC_APP_URL}/payment/success`);
++      u.searchParams.set('orderId', pending.orderId);
++      if (pending.isGuest && pending.guestEmail) {
++        u.searchParams.set('guest', 'true');
++        u.searchParams.set('email', pending.guestEmail);
++      }
++      return NextResponse.redirect(u.toString());
 +    }
-+  });
-+  it('before the start: price change, create and delete are allowed but need review', () => {
-+    expect(staffTicketChangeDecision(false, { kind: 'update', priceChanged: true })).toEqual({ allowed: true, needsReview: true });
-+    expect(staffTicketChangeDecision(false, { kind: 'create' })).toEqual({ allowed: true, needsReview: true });
-+    expect(staffTicketChangeDecision(false, { kind: 'delete' })).toEqual({ allowed: true, needsReview: true });
-+  });
-+  it('after the start: price change, create and delete are refused', () => {
-+    for (const c of [{ kind: 'update', priceChanged: true }, { kind: 'create' }, { kind: 'delete' }] as const) {
-+      expect(staffTicketChangeDecision(true, c)).toEqual({ allowed: false, message: PRICING_LOCKED_MESSAGE });
-+    }
-+  });
-+});
-diff --git a/tests/staff-ticket-actions.test.ts b/tests/staff-ticket-actions.test.ts
+     return NextResponse.redirect(
+       `${process.env.NEXT_PUBLIC_APP_URL}/payment/error?error=system_error&message=${encodeURIComponent(
+         error instanceof Error ? error.message : 'Unknown error'
+diff --git a/src/components/events/clientside/event-ticket-booking.tsx b/src/components/events/clientside/event-ticket-booking.tsx
+index 13f52f7..b885d03 100644
+--- a/src/components/events/clientside/event-ticket-booking.tsx
++++ b/src/components/events/clientside/event-ticket-booking.tsx
+@@ -25,6 +25,7 @@ import { Input } from '@/components/ui/input';
+ import { Label } from '@/components/ui/label';
+ import { toast } from 'sonner';
+ import { initiateOrder } from '@/actions/order.actions';
++import { emailPartsFor, isLargeOrder, EMAIL_BATCH_SIZE } from '@/lib/orders/large-order';
+ import { useSession } from '@/lib/auth-client';
+ import { AuthModal } from '@/components/auth/auth-modal';
+ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+@@ -576,6 +577,37 @@ export function EventTicketBooking({
+             </>
+           )}
+ 
++          {/* Guidance for big orders */}
++          {isLargeOrder(getTotalQuantity()) && !event.isFree && (
++            <Alert className="border-amber-300 bg-amber-50" role="note">
++              <Clock className="h-4 w-4 text-amber-600" />
++              <AlertDescription className="text-amber-900 space-y-1.5">
++                <p className="font-medium">
++                  Buying {getTotalQuantity()} tickets? Please read before paying.
++                </p>
++                <ul className="list-disc pl-4 space-y-1 text-sm">
++                  <li>
++                    Your tickets are created after payment is confirmed. For a
++                    large order this can take a few minutes.
++                  </li>
++                  <li>
++                    They are emailed in {emailPartsFor(getTotalQuantity())} parts of up
++                    to {EMAIL_BATCH_SIZE} tickets each. Check your inbox and spam
++                    folder for all of them.
++                  </li>
++                  <li>
++                    <strong>Pay only once.</strong> Do not refresh or pay again if
++                    the page is slow. Your payment is safe and your tickets will
++                    still be issued.
++                  </li>
++                  <li>
++                    Double-check your email address. Every ticket is sent there.
++                  </li>
++                </ul>
++              </AlertDescription>
++            </Alert>
++          )}
++
+           {/* Purchase Mode Tabs */}
+           {getTotalQuantity() > 0 && (
+             <Tabs
+diff --git a/src/components/payment/auto-refresh.tsx b/src/components/payment/auto-refresh.tsx
 new file mode 100644
-index 0000000..1bff0e0
+index 0000000..9a30f5a
 --- /dev/null
-+++ b/tests/staff-ticket-actions.test.ts
-@@ -0,0 +1,126 @@
-+// Server-side enforcement for a team member (staff Manager) changing ticket types:
-+// allowed before the event starts (price changes send a live event back to review),
-+// locked once it has started, and never available to someone with no access.
-+import { beforeEach, describe, expect, it, vi } from 'vitest';
++++ b/src/components/payment/auto-refresh.tsx
+@@ -0,0 +1,18 @@
++'use client';
 +
-+const state = vi.hoisted(() => ({
-+  session: null as null | { user: { id: string; role: string; subRole: string } },
-+  access: null as null | Record<string, unknown>,
-+  event: null as null | Record<string, unknown>,
-+  ticketType: null as null | Record<string, unknown>,
-+  calls: [] as string[],
-+  reviewRows: 1,
-+}));
++import { useEffect } from 'react';
++import { useRouter } from 'next/navigation';
 +
-+vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
-+vi.mock('next/cache', () => ({ revalidatePath: () => {} }));
-+vi.mock('@/lib/auth', () => ({ auth: { api: { getSession: async () => state.session } } }));
-+vi.mock('@/lib/staff/access', () => ({
-+  resolveEventAccess: async () => state.access,
-+  can: (a: { permissions: Set<string> } | null, p: string) => !!a && a.permissions.has(p),
-+  isOwnerOrAdmin: () => false,
-+}));
-+vi.mock('@/actions/notification.actions', () => ({
-+  createEventNotification: async (_id: string, kind: string) => { state.calls.push(`notify:${kind}`); },
-+}));
-+vi.mock('@/lib/prisma', () => ({
-+  prisma: {
-+    event: {
-+      findUnique: async () => state.event,
-+      updateMany: async () => { state.calls.push('event.updateMany'); return { count: state.reviewRows }; },
-+    },
-+    ticketType: {
-+      findUnique: async () => state.ticketType,
-+      create: async ({ data }: { data: Record<string, unknown> }) => { state.calls.push('ticketType.create'); return { id: 'new', ...data }; },
-+      update: async ({ data }: { data: Record<string, unknown> }) => { state.calls.push('ticketType.update'); return { id: 'tt1', ...data }; },
-+      delete: async () => { state.calls.push('ticketType.delete'); return {}; },
-+    },
-+  },
-+}));
-+
-+import { createTicketType, updateTicketType, deleteTicketType } from '@/actions/ticket.actions';
-+
-+const FUTURE = new Date(Date.now() + 86_400_000);
-+const PAST = new Date(Date.now() - 3_600_000);
-+const base = { name: 'Regular', price: 5000, quantity: 10, eventId: 'e1' };
-+
-+function setup(opts: { started: boolean; staff?: boolean; sold?: number }) {
-+  const event = { id: 'e1', userId: 'org1', startDateTime: opts.started ? PAST : FUTURE, endDateTime: opts.started ? FUTURE : new Date(FUTURE.getTime() + 3_600_000), publishedStatus: 'PUBLISHED' };
-+  state.event = event;
-+  state.ticketType = { id: 'tt1', eventId: 'e1', price: 5000, quantity: 10, event, tickets: Array.from({ length: opts.sold ?? 0 }) };
-+  state.session = { user: { id: 'mgr1', role: 'USER', subRole: 'ORDINARY' } };
-+  state.access = opts.staff === false ? null : { eventId: 'e1', organizerId: 'org1', via: 'STAFF', staffId: 's1', permissions: new Set(['MANAGE_EVENTS', 'VIEW_EVENTS']) };
-+  state.calls = [];
-+  state.reviewRows = 1;
++/** Re-reads the page every few seconds (up to a limit) while tickets are still being prepared. */
++export function AutoRefresh({ everyMs = 8000, maxTimes = 30 }: { everyMs?: number; maxTimes?: number }) {
++  const router = useRouter();
++  useEffect(() => {
++    let n = 0;
++    const id = setInterval(() => {
++      if (++n > maxTimes) return clearInterval(id);
++      router.refresh();
++    }, everyMs);
++    return () => clearInterval(id);
++  }, [router, everyMs, maxTimes]);
++  return null;
 +}
-+
-+beforeEach(() => setup({ started: false }));
-+
-+describe('a manager changing ticket types BEFORE the event starts', () => {
-+  it('may change a price, and the live event is sent back to review', async () => {
-+    const r = await updateTicketType({ ...base, id: 'tt1', price: 6500 });
-+    expect(r.success).toBe(true);
-+    expect(r.sentForReview).toBe(true);
-+    expect(state.calls).toEqual(['ticketType.update', 'event.updateMany', 'notify:EVENT_SUBMITTED']);
-+  });
-+  it('may change only name/quantity without any review', async () => {
-+    const r = await updateTicketType({ ...base, id: 'tt1', name: 'Regular+', quantity: 40 });
-+    expect(r.success).toBe(true);
-+    expect(r.sentForReview).toBe(false);
-+    expect(state.calls).toEqual(['ticketType.update']);
-+  });
-+  it('may add and remove ticket types (each sends the event to review)', async () => {
-+    const c = await createTicketType({ ...base, name: 'VIP', price: 20000 });
-+    expect(c.success).toBe(true);
-+    expect(c.sentForReview).toBe(true);
-+    const d = await deleteTicketType('tt1');
-+    expect(d.success).toBe(true);
-+    expect(d.sentForReview).toBe(true);
-+  });
-+  it('does not claim a review when the event was not live (nothing to take down)', async () => {
-+    state.reviewRows = 0;
-+    const r = await updateTicketType({ ...base, id: 'tt1', price: 6500 });
-+    expect(r.success).toBe(true);
-+    expect(r.sentForReview).toBe(false);
-+    expect(state.calls).not.toContain('notify:EVENT_SUBMITTED');
-+  });
-+});
-+
-+describe('a manager changing ticket types AFTER the event has started', () => {
-+  beforeEach(() => setup({ started: true }));
-+
-+  it('cannot change a price, and nothing is written', async () => {
-+    const r = await updateTicketType({ ...base, id: 'tt1', price: 1 });
-+    expect(r.success).toBe(false);
-+    expect(r.message).toMatch(/started/i);
-+    expect(state.calls).toEqual([]);
-+  });
-+  it('cannot add or remove ticket types, and nothing is written', async () => {
-+    const c = await createTicketType({ ...base, name: 'Cheap', price: 1 });
-+    const d = await deleteTicketType('tt1');
-+    expect(c.success).toBe(false);
-+    expect(d.success).toBe(false);
-+    expect(state.calls).toEqual([]);
-+  });
-+  it('can still adjust name and quantity (price unchanged), with no review', async () => {
-+    const r = await updateTicketType({ ...base, id: 'tt1', name: 'Regular (late)', quantity: 99 });
-+    expect(r.success).toBe(true);
-+    expect(r.sentForReview).toBe(false);
-+    expect(state.calls).toEqual(['ticketType.update']);
-+  });
-+});
-+
-+describe('someone with no access to the event', () => {
-+  beforeEach(() => setup({ started: false, staff: false }));
-+  it('is refused for create, update and delete', async () => {
-+    expect((await createTicketType({ ...base })).success).toBe(false);
-+    expect((await updateTicketType({ ...base, id: 'tt1', price: 1 })).success).toBe(false);
-+    expect((await deleteTicketType('tt1')).success).toBe(false);
-+    expect(state.calls).toEqual([]);
-+  });
-+  it('is refused when only a lesser permission is held (no MANAGE_EVENTS)', async () => {
-+    state.access = { eventId: 'e1', organizerId: 'org1', via: 'STAFF', staffId: 's1', permissions: new Set(['SCAN_TICKETS']) };
-+    expect((await updateTicketType({ ...base, id: 'tt1', price: 1 })).success).toBe(false);
-+    expect(state.calls).toEqual([]);
-+  });
-+});
-diff --git a/tests/staff-update-event.test.ts b/tests/staff-update-event.test.ts
+diff --git a/src/lib/email-service.ts b/src/lib/email-service.ts
+index baeecab..b252b19 100644
+--- a/src/lib/email-service.ts
++++ b/src/lib/email-service.ts
+@@ -16,6 +16,7 @@ import {
+ } from "./notification-template";
+ import { sendEmail, emailErrorMessage } from "./email/email-provider";
+ import { buildTicketPdfBuffer } from "./ticket-pdf";
++import { EMAIL_BATCH_SIZE } from "./orders/large-order";
+ 
+ // ─── Types ────────────────────────────────────────────────────────────────────
+ 
+@@ -33,7 +34,7 @@ interface EmailService {
+ // ─── Implementation ───────────────────────────────────────────────────────────
+ 
+ /** One email carries at most this many tickets (QR codes in the body + one PDF each). */
+-export const TICKET_EMAIL_BATCH_SIZE = 10;
++export const TICKET_EMAIL_BATCH_SIZE = EMAIL_BATCH_SIZE;
+ 
+ class UniversalEmailService implements EmailService {
+   async sendTicketEmail(order: any, tickets: any[]): Promise<void> {
+diff --git a/src/lib/orders/large-order.ts b/src/lib/orders/large-order.ts
 new file mode 100644
-index 0000000..ed2fbe7
+index 0000000..db631bc
 --- /dev/null
-+++ b/tests/staff-update-event.test.ts
-@@ -0,0 +1,141 @@
-+// updateEvent for a team member (staff Manager): small edits keep a live event live, a date change sends
-+// it back to review, and once the event has started the date cannot be changed at all.
-+import { beforeEach, describe, expect, it, vi } from 'vitest';
++++ b/src/lib/orders/large-order.ts
+@@ -0,0 +1,16 @@
++// Shared by the booking form, the success page and the email service. Pure and client-safe.
 +
-+const state = vi.hoisted(() => ({
-+  session: null as null | { user: { id: string; role: string; subRole: string } },
-+  access: null as null | Record<string, unknown>,
-+  existing: null as null | Record<string, unknown>,
-+  hasProfile: true,
-+  updates: [] as Record<string, unknown>[],
-+  notified: [] as string[],
-+}));
++/** Tickets per email. Orders bigger than this are emailed in several parts. */
++export const EMAIL_BATCH_SIZE = 10;
++/** From this many tickets the buyer is shown the large-order guidance. */
++export const LARGE_ORDER_THRESHOLD = 10;
 +
-+vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
-+vi.mock('next/cache', () => ({ revalidatePath: () => {} }));
-+vi.mock('@/lib/auth', () => ({ auth: { api: { getSession: async () => state.session } } }));
-+vi.mock('@/lib/share-image-server', () => ({
-+  validateAndMeasureShareImage: async () => ({}),
-+  validateAndMeasureMobileImage: async () => ({}),
-+  ShareImageError: class extends Error {},
-+}));
-+vi.mock('@/lib/staff/access', () => ({
-+  resolveEventAccess: async () => state.access,
-+  can: (a: { permissions: Set<string> } | null, p: string) => !!a && a.permissions.has(p),
-+}));
-+vi.mock('@/actions/notification.actions', () => ({
-+  createEventNotification: async (_id: string, kind: string) => { state.notified.push(kind); },
-+}));
-+vi.mock('@/lib/prisma', () => ({
-+  prisma: {
-+    organizerProfile: { findUnique: async () => (state.hasProfile ? { id: 'p1' } : null) },
-+    event: {
-+      findUnique: async () => state.existing,
-+      update: async ({ data }: { data: Record<string, unknown> }) => { state.updates.push(data); return { id: 'e1', slug: 'show', ...data }; },
-+    },
-+  },
-+}));
++export const isLargeOrder = (quantity: number) => quantity >= LARGE_ORDER_THRESHOLD;
 +
-+import { updateEvent } from '@/actions/event.actions';
++export const emailPartsFor = (quantity: number) =>
++  quantity <= 0 ? 0 : Math.ceil(quantity / EMAIL_BATCH_SIZE);
 +
-+const H = 3_600_000;
-+const NOW = Date.now();
-+
-+function setup(opts: { started: boolean; status?: string; actor?: 'manager' | 'organizer-also-staff' | 'stranger' | 'owner' }) {
-+  const start = new Date(NOW + (opts.started ? -H : 24 * H));
-+  const end = new Date(NOW + (opts.started ? 3 * H : 27 * H));
-+  state.existing = { id: 'e1', userId: 'org1', title: 'Show', slug: 'show', tags: [], publishedStatus: opts.status ?? 'PUBLISHED', startDateTime: start, endDateTime: end };
-+  const actor = opts.actor ?? 'manager';
-+  state.session = { user: { id: actor === 'owner' ? 'org1' : 'u2', role: 'USER', subRole: actor === 'organizer-also-staff' || actor === 'owner' ? 'ORGANIZER' : 'ORDINARY' } };
-+  state.access = actor === 'stranger' ? null : actor === 'owner' ? null : { eventId: 'e1', organizerId: 'org1', via: 'STAFF', staffId: 's1', permissions: new Set(['MANAGE_EVENTS', 'VIEW_EVENTS']) };
-+  state.hasProfile = true;
-+  state.updates = [];
-+  state.notified = [];
-+  return { start, end };
++/** True while a paid order is still waiting for some of its tickets. */
++export function ticketsStillProcessing(order: { paymentStatus: string; quantity: number; ticketCount: number }) {
++  return order.paymentStatus !== 'COMPLETED' || order.ticketCount < order.quantity;
 +}
+diff --git a/tests/large-order-ui.test.ts b/tests/large-order-ui.test.ts
+new file mode 100644
+index 0000000..53246a5
+--- /dev/null
++++ b/tests/large-order-ui.test.ts
+@@ -0,0 +1,27 @@
++import { describe, expect, it } from 'vitest';
++import { EMAIL_BATCH_SIZE, LARGE_ORDER_THRESHOLD, emailPartsFor, isLargeOrder, ticketsStillProcessing } from '@/lib/orders/large-order';
 +
-+const payload = (start: Date, end: Date, over: Record<string, unknown> = {}) => ({
-+  id: 'e1', title: 'Show', description: 'edited', tagIds: [], venueId: 'v1', eventType: 'STANDARD', isFree: false,
-+  startDateTime: start, endDateTime: end, publishedStatus: 'PUBLISHED', ...over,
-+});
-+
-+describe('manager edits BEFORE the event starts', () => {
-+  it('a description-only save keeps the event PUBLISHED and does not re-submit it for review', async () => {
-+    const { start, end } = setup({ started: false });
-+    const r = await updateEvent(payload(start, end));
-+    expect(r.success).toBe(true);
-+    expect(state.updates[0].publishedStatus).toBe('PUBLISHED');
-+    expect(state.notified).toEqual([]);
++describe('large-order guidance helpers', () => {
++  it('only orders of 10+ tickets are treated as large', () => {
++    expect(isLargeOrder(LARGE_ORDER_THRESHOLD - 1)).toBe(false);
++    expect(isLargeOrder(LARGE_ORDER_THRESHOLD)).toBe(true);
++    expect(isLargeOrder(100)).toBe(true);
 +  });
-+  it('moving the date sends it back to review', async () => {
-+    const { start, end } = setup({ started: false });
-+    const r = await updateEvent(payload(new Date(start.getTime() + H), new Date(end.getTime() + H)));
-+    expect(r.success).toBe(true);
-+    expect(state.updates[0].publishedStatus).toBe('PENDING_REVIEW');
-+    expect(state.notified).toEqual(['EVENT_SUBMITTED']);
++  it('tells the buyer how many emails to expect', () => {
++    expect(emailPartsFor(100)).toBe(10);
++    expect(emailPartsFor(101)).toBe(11);
++    expect(emailPartsFor(10)).toBe(1);
++    expect(emailPartsFor(0)).toBe(0);
++    expect(EMAIL_BATCH_SIZE).toBe(10);
 +  });
-+  it('a save of something that was not published never publishes it', async () => {
-+    const { start, end } = setup({ started: false, status: 'DRAFT' });
-+    await updateEvent(payload(start, end));
-+    expect(state.updates[0].publishedStatus).toBe('PENDING_REVIEW');
++  it('the number promised on screen matches what the email service really sends', async () => {
++    const { TICKET_EMAIL_BATCH_SIZE } = await import('@/lib/email-service');
++    expect(TICKET_EMAIL_BATCH_SIZE).toBe(EMAIL_BATCH_SIZE);
 +  });
-+  it('an explicit draft request is honoured', async () => {
-+    const { start, end } = setup({ started: false });
-+    await updateEvent(payload(start, end, { publishedStatus: 'DRAFT' }));
-+    expect(state.updates[0].publishedStatus).toBe('DRAFT');
-+  });
-+});
-+
-+describe('manager edits AFTER the event has started', () => {
-+  it('cannot move the date or time, and nothing is written', async () => {
-+    const { start, end } = setup({ started: true });
-+    const moved = await updateEvent(payload(start, new Date(end.getTime() + 5 * H)));
-+    const movedStart = await updateEvent(payload(new Date(start.getTime() + H), end));
-+    expect(moved.success).toBe(false);
-+    expect(movedStart.success).toBe(false);
-+    expect(moved.message).toMatch(/started/i);
-+    expect(state.updates).toEqual([]);
-+  });
-+  it('can still make a small edit, and the live event stays PUBLISHED', async () => {
-+    const { start, end } = setup({ started: true });
-+    const r = await updateEvent(payload(start, end));
-+    expect(r.success).toBe(true);
-+    expect(state.updates[0].publishedStatus).toBe('PUBLISHED');
-+  });
-+});
-+
-+describe('who may use the staff path', () => {
-+  it('a stranger with no membership is refused', async () => {
-+    const { start, end } = setup({ started: false, actor: 'stranger' });
-+    const r = await updateEvent(payload(start, end));
-+    expect(r.success).toBe(false);
-+    expect(state.updates).toEqual([]);
-+  });
-+  it('an organizer in their own right can still manage ANOTHER organizer\'s event as a team member', async () => {
-+    const { start, end } = setup({ started: false, actor: 'organizer-also-staff' });
-+    const r = await updateEvent(payload(start, end));
-+    expect(r.success).toBe(true);
-+    expect(state.updates[0].publishedStatus).toBe('PUBLISHED');
-+  });
-+  it('...but is still bound by the lock after the start', async () => {
-+    const { start, end } = setup({ started: true, actor: 'organizer-also-staff' });
-+    const r = await updateEvent(payload(new Date(start.getTime() + H), end));
-+    expect(r.success).toBe(false);
-+  });
-+  it('an organizer with no membership on someone else\'s event is refused', async () => {
-+    const { start, end } = setup({ started: false, actor: 'organizer-also-staff' });
-+    state.access = null;
-+    const r = await updateEvent(payload(start, end));
-+    expect(r.success).toBe(false);
-+    expect(state.updates).toEqual([]);
-+  });
-+});
-+
-+describe('the owner is unchanged', () => {
-+  it('the organizer\'s own edit still goes to review, and may change dates after the start', async () => {
-+    const { start, end } = setup({ started: true, actor: 'owner' });
-+    const r = await updateEvent(payload(new Date(start.getTime() - H), end));
-+    expect(r.success).toBe(true);
-+    expect(state.updates[0].publishedStatus).toBe('PENDING_REVIEW');
++  it('a paid order is "processing" until it is COMPLETED and every ticket exists', () => {
++    expect(ticketsStillProcessing({ paymentStatus: 'PENDING', quantity: 100, ticketCount: 0 })).toBe(true);
++    expect(ticketsStillProcessing({ paymentStatus: 'FAILED', quantity: 100, ticketCount: 0 })).toBe(true);
++    expect(ticketsStillProcessing({ paymentStatus: 'COMPLETED', quantity: 100, ticketCount: 50 })).toBe(true);
++    expect(ticketsStillProcessing({ paymentStatus: 'COMPLETED', quantity: 100, ticketCount: 100 })).toBe(false);
 +  });
 +});

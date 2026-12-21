@@ -1,12 +1,14 @@
 // app/payment/success/page.tsx 
 import { prisma } from '@/lib/prisma';
 import Link from 'next/link';
-import { CheckCircle, Mail, Download, Calendar, MapPin, Ticket, Users, ArrowRight } from 'lucide-react';
+import { CheckCircle, Clock, Mail, Download, Calendar, MapPin, Ticket, Users, ArrowRight } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { format } from 'date-fns';
+import { AutoRefresh } from '@/components/payment/auto-refresh';
+import { emailPartsFor, isLargeOrder, ticketsStillProcessing } from '@/lib/orders/large-order';
 
 interface SearchParams {
   orderId?: string;
@@ -148,6 +150,13 @@ export default async function PaymentSuccess({
     );
   }
 
+  const processing = ticketsStillProcessing({
+    paymentStatus: order.paymentStatus,
+    quantity: order.quantity,
+    ticketCount: order.tickets.length,
+  });
+  const ticketTotal = order.quantity;
+
   const formatCurrency = (amount: number) => {
     return new Intl.NumberFormat('en-NG', {
       style: 'currency',
@@ -171,11 +180,38 @@ export default async function PaymentSuccess({
         </div>
         <h1 className="text-3xl font-bold mb-2">Payment Successful! 🎉</h1>
         <p className="text-lg text-muted-foreground">
-          Your tickets have been confirmed
+          {processing
+            ? 'Your payment was received. We are preparing your tickets.'
+            : 'Your tickets have been confirmed'}
         </p>
       </div>
 
+      {processing && (
+        <Alert className="border-amber-300 bg-amber-50 mb-6" role="status">
+          <Clock className="h-5 w-5 text-amber-600" />
+          <AlertDescription className="text-amber-900 ml-2 space-y-1">
+            <p className="font-semibold">
+              {isLargeOrder(ticketTotal)
+                ? `Creating your ${ticketTotal} tickets. This can take a few minutes.`
+                : 'Your tickets are being created.'}
+            </p>
+            <p className="text-sm">
+              <strong>Please do not pay again.</strong> You have already paid and
+              your tickets will be issued and emailed to you. This page updates by
+              itself; you can also close it and check your email in a few minutes.
+              Order reference: <span className="font-mono">{order.id.slice(-8)}</span>
+            </p>
+            <p className="text-sm">
+              If nothing arrives within 30 minutes, contact support with that
+              reference and we will issue them straight away.
+            </p>
+          </AlertDescription>
+        </Alert>
+      )}
+      {processing && <AutoRefresh />}
+
       {/* Email Confirmation Alert */}
+      {!processing && (
       <Alert className="border-green-200 bg-green-50 mb-6">
         <Mail className="h-5 w-5 text-green-600" />
         <AlertDescription className="text-green-800 ml-2">
@@ -191,8 +227,17 @@ export default async function PaymentSuccess({
               Please check your inbox and spam folder.
             </>
           )}
+          {isLargeOrder(order.tickets.length) && (
+            <>
+              {' '}
+              Because this is a large order, they arrive as{' '}
+              {emailPartsFor(order.tickets.length)} separate emails (up to 10
+              tickets each); it can take a few minutes for all of them to appear.
+            </>
+          )}
         </AlertDescription>
       </Alert>
+      )}
 
       {/* Order Summary Card */}
       <Card className="mb-6">

@@ -2,6 +2,7 @@
 'use client';
 
 import { useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { format } from 'date-fns';
 import {
   Dialog,
@@ -119,6 +120,7 @@ export function OrderDetailModal({
   isOrganizerView = false,
 }: OrderDetailModalProps) {
   const [refundNotes, setRefundNotes] = useState('');
+  const router = useRouter();
   const [isProcessing, setIsProcessing] = useState(false);
   const customerInfo = getCustomerInfo(order);
 
@@ -825,7 +827,7 @@ export function OrderDetailModal({
               <Button
                 variant="outline"
                 onClick={() =>
-                  window.open(`mailto:${order.buyer.email}`, '_blank')
+                  window.open(`mailto:${customerInfo.email}`, '_blank')
                 }
               >
                 <Mail className="w-4 h-4 mr-1" />
@@ -879,34 +881,40 @@ export function OrderDetailModal({
                 </Button>
               )}
 
-              {/* Generate Tickets Button - for completed orders without tickets */}
-              {orderIsCompleted &&
-                (!order.tickets || order.tickets.length === 0) && (
+              {/* Recover a PAID order whose tickets were not (fully) created: verifies the payment with
+                  Paystack, creates the missing tickets, deducts stock and emails them. Admin only. */}
+              {isAdmin &&
+                order.paystackId &&
+                order.paymentStatus !== 'REFUNDED' &&
+                (order.tickets?.length ?? 0) < (order.quantity ?? 1) && (
                   <Button
                     variant="default"
                     onClick={async () => {
+                      const missing =
+                        (order.quantity ?? 0) - (order.tickets?.length ?? 0);
+                      const ok = window.confirm(
+                        `Issue the missing ${missing} ticket(s) for this order?\n\n` +
+                          'The payment is re-checked with Paystack first. If it was not paid in full, nothing is created. ' +
+                          'Stock is deducted and the tickets are emailed to the buyer.'
+                      );
+                      if (!ok) return;
                       try {
                         setIsProcessing(true);
-                        // Call an action to regenerate tickets for this order
-                        const response = await fetch(
-                          `/api/orders/${order.id}/regenerate-tickets`,
-                          {
-                            method: 'POST',
-                          }
+                        const { recoverPaidOrder } = await import(
+                          '@/actions/order.actions'
                         );
-                        const result = await response.json();
-
-                        if (result.success) {
-                          toast.success('Tickets generated successfully');
-                          // Refresh the modal data or close and reopen
+                        const res = await recoverPaidOrder(order.id);
+                        if (res.success) {
+                          toast.success(res.message || 'Order recovered');
                           onClose();
+                          router.refresh();
                         } else {
                           toast.error(
-                            result.message || 'Failed to generate tickets'
+                            res.message || 'Could not recover this order'
                           );
                         }
-                      } catch (error) {
-                        toast.error('Failed to generate tickets');
+                      } catch {
+                        toast.error('Could not recover this order');
                       } finally {
                         setIsProcessing(false);
                       }
@@ -914,7 +922,7 @@ export function OrderDetailModal({
                     disabled={isProcessing}
                   >
                     <Ticket className="w-4 h-4 mr-1" />
-                    Generate Tickets
+                    {isProcessing ? 'Issuing tickets…' : 'Issue tickets (recover paid order)'}
                   </Button>
                 )}
             </div>

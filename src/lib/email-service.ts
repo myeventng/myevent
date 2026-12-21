@@ -16,6 +16,7 @@ import {
 } from "./notification-template";
 import { sendEmail, emailErrorMessage } from "./email/email-provider";
 import { buildTicketPdfBuffer } from "./ticket-pdf";
+import { EMAIL_BATCH_SIZE } from "./orders/large-order";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -32,11 +33,47 @@ interface EmailService {
 
 // ─── Implementation ───────────────────────────────────────────────────────────
 
+/** One email carries at most this many tickets (QR codes in the body + one PDF each). */
+export const TICKET_EMAIL_BATCH_SIZE = EMAIL_BATCH_SIZE;
+
 class UniversalEmailService implements EmailService {
   async sendTicketEmail(order: any, tickets: any[]): Promise<void> {
     if (!order || !tickets || tickets.length === 0) {
       throw new Error("Invalid order or tickets data for email");
     }
+
+    // Small orders: one email, exactly as before.
+    if (tickets.length <= TICKET_EMAIL_BATCH_SIZE) {
+      return this.sendTicketEmailBatch(order, tickets);
+    }
+
+    // Large orders (e.g. 100 tickets) would make one enormous email: 100 inline QR codes and 100 PDF
+    // attachments, which is slow to build and gets rejected by mail providers. Send it in parts instead.
+    // A failed part does not stop the others; the failures are reported together at the end.
+    const parts: any[][] = [];
+    for (let i = 0; i < tickets.length; i += TICKET_EMAIL_BATCH_SIZE) {
+      parts.push(tickets.slice(i, i + TICKET_EMAIL_BATCH_SIZE));
+    }
+    const failures: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      try {
+        await this.sendTicketEmailBatch(order, parts[i], { part: i + 1, parts: parts.length });
+      } catch (e) {
+        failures.push(`part ${i + 1}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error(
+        `${failures.length} of ${parts.length} ticket emails failed (${failures.join("; ")})`,
+      );
+    }
+  }
+
+  private async sendTicketEmailBatch(
+    order: any,
+    tickets: any[],
+    part?: { part: number; parts: number },
+  ): Promise<void> {
 
     const event = order.event || tickets[0]?.ticketType?.event;
     const venue = event?.venue;
@@ -116,7 +153,7 @@ class UniversalEmailService implements EmailService {
 
     const result = await sendEmail({
       to: buyerEmail,
-      subject: `🎟️ Your tickets for ${event.title}`,
+      subject: `🎟️ Your tickets for ${event.title}${part ? ` (part ${part.part} of ${part.parts})` : ""}`,
       html: typeof html === "string" ? html : await html,
       // If PDF generation failed for every ticket this is empty and the
       // email still goes out with the QR codes in the body.
